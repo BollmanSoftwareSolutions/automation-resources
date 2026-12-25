@@ -30,6 +30,25 @@ Run in this order from the repository root. Use check-only commands that do not 
 | Lint | |
 | Other | |
 
+## SonarQube
+
+| Setting | Value |
+| --- | --- |
+| Server URL | `https://sonarqube.example.com` |
+| Project key | |
+| Organization (SonarQube Cloud only) | |
+| Token environment variable | `SONARQUBE_TOKEN` |
+| Edition | `Unknown`, `Community Build`, `Developer`, `Enterprise`, `Data Center`, or `Cloud` |
+| Azure DevOps organization and project | `https://dev.azure.com/<org>`, `<project>` |
+| Azure pipeline ID that runs the analysis | |
+| Pipeline wait limit | 30 minutes |
+| Local scan | `Disabled` |
+| Local scan command | |
+
+Enter the name of the variable, never the token.
+
+Leave the edition as `Unknown` until it is confirmed. Local scans stay off until it is set to an edition that supports branch analysis.
+
 ## Standards
 
 Documents to review against, in addition to the ones found automatically:

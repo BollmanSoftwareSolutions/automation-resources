@@ -12,7 +12,7 @@ The text the user entered with this skill is the review request. If there is non
 1. Read [review-process.md](review-process.md) in full and follow every step in order.
 2. Write the report using [report-template.md](report-template.md).
 
-Both files are in the same directory as this skill.
+These files, and the others the process refers to, are in the same directory as this skill.
 
 ## GitHub Copilot notes
 

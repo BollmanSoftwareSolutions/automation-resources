@@ -9,6 +9,7 @@ Write each review comment so it can be pasted into a GitHub or Azure DevOps PR u
 # PR Review: <PR title, or a short description of the change>
 
 **Recommendation:** <Approve | Approve with comments | Request changes | Unable to complete>
+**Review type:** <Pre-PR | Published PR>
 **Branch:** `<head>` into `<base>`
 **Commit reviewed:** `<short SHA>`
 **Pull request:** <link, or "Not opened">
@@ -31,7 +32,7 @@ Write each review comment so it can be pasted into a GitHub or Azure DevOps PR u
 
 ## Shortcomings
 
-<One line for each Blocking, Major, and Minor finding, unmet requirement, and failed check. Refer to the comment that has the detail.>
+<One line for each Blocking, Major, and Minor finding, unmet requirement, and failed check, including a failed SonarQube quality gate. Refer to the comment that has the detail.>
 
 - **<Severity>:** <shortcoming> (<C1>)
 
@@ -42,7 +43,19 @@ Write each review comment so it can be pasted into a GitHub or Azure DevOps PR u
 | Build | <Pass / Fail / Not run / Not configured> | `<command>` | <result or reason> |
 | Tests | | | <passed, failed, and skipped counts> |
 | Lint | | | |
+| SonarQube quality gate | | <link to the analysis> | <failed conditions with actual and required values, or reason> |
 | <Other> | | | |
+
+## SonarQube
+
+**Quality gate:** <Passed | Failed | Not run | Not configured>
+**Analyzed commit:** `<short SHA>` (<matches the reviewed commit | does not match | could not be determined>)
+**Source:** <Existing analysis | Azure pipeline run started by this review, with link | Local scan>
+**New code:** <coverage>% coverage, <duplication>% duplication, <count> issues, <count> security hotspots to review
+
+| Issue | Location | SonarQube severity | Review severity | Assessment |
+| --- | --- | --- | --- | --- |
+| [<rule key>: <message>](<link>) | `<path>:<line>` | <severity, or Hotspot> | <Blocking / Major / Minor / Question / None> | <Confirmed (C1) / Likely false positive: reason / Needs decision (C2)> |
 
 ## Review comments
 

@@ -1,18 +1,21 @@
 # Pull request review
 
-An AI-assisted review of a feature branch for Claude Code, GitHub Copilot, and Cursor. It compares the changes with a Jira or Azure DevOps work item, runs the repository's checks, reviews the code, and writes a standard report. It does not change code or post comments.
+An AI-assisted review of a feature branch for Claude Code, GitHub Copilot, and Cursor. It compares the changes with a Jira or Azure DevOps work item, runs the repository's checks, includes SonarQube results, reviews the code, and writes a standard report. It does not change code or post comments.
+
+Use it before opening a PR, so that problems are fixed before a reviewer spends time on them, or on a PR that is already published.
 
 | File | Purpose |
 | --- | --- |
 | [review-process.md](review-process.md) | The review steps, shared by all platforms |
 | [report-template.md](report-template.md) | The report format |
-| [technologies/](technologies/) | Checks and default commands for [.NET](technologies/dotnet.md) and [React](technologies/react.md) |
+| [sonarqube.md](sonarqube.md) | How to get and assess SonarQube results |
+| [technologies/](technologies/) | Checks and default commands for [.NET](technologies/dotnet.md), [React](technologies/react.md), and [SQL Server](technologies/sql.md) |
 | [config.example.md](config.example.md) | Optional settings for each reviewed repository |
 | [claude/](claude/SKILL.md), [copilot/](copilot/SKILL.md), [cursor/](cursor/SKILL.md) | The `pr-review` skill for each platform |
 
 ## Install
 
-Copy the platform's `SKILL.md`, the two shared files, and the `technologies` directory into one skill directory in the repository you want to review:
+Copy the platform's `SKILL.md`, the three shared files, and the `technologies` directory into one skill directory in the repository you want to review:
 
 | Platform | Skill directory |
 | --- | --- |
@@ -27,7 +30,7 @@ $source = "shared/pull-request"
 $skill = "C:/path/to/your-repo/.claude/skills/pr-review"
 
 New-Item -ItemType Directory -Force $skill
-Copy-Item "$source/claude/SKILL.md", "$source/review-process.md", "$source/report-template.md" $skill
+Copy-Item "$source/claude/SKILL.md", "$source/review-process.md", "$source/report-template.md", "$source/sonarqube.md" $skill
 Copy-Item -Recurse -Force "$source/technologies" $skill
 ```
 
@@ -40,6 +43,7 @@ Then, in the repository to be reviewed:
 1. Copy `config.example.md` to `.pr-review/config.md`, fill it in, and commit it to the base branch. This is optional, but listing the validation commands makes reviews more consistent.
 2. Add `.pr-review/reports/` to `.gitignore`.
 3. Connect a work item source: a Jira or Azure DevOps MCP server, or a signed-in `acli` or `az` CLI (with the `azure-devops` extension). Without one, the review asks you to paste the work item.
+4. Connect SonarQube: use the [SonarQube MCP server](https://github.com/SonarSource/sonarqube-mcp-server), or set `SONARQUBE_TOKEN` to a user token with read access. Fill in the SonarQube section of the config. If the current commit has not been analyzed, the review can offer to run the Azure pipeline, which needs the `az` CLI and permission to queue builds. Local scans are off by default. See [sonarqube.md](sonarqube.md).
 
 ## Use
 
@@ -48,6 +52,7 @@ Check out the feature branch and run the skill in the agent's chat:
 ```text
 /pr-review PROJ-123
 /pr-review AB#4567 feature/export-orders main
+/pr-review https://dev.azure.com/<org>/<project>/_git/<repo>/pullrequest/123
 ```
 
 The report is shown in chat and saved in `.pr-review/reports/`.
