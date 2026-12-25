@@ -6,12 +6,13 @@ An AI-assisted review of a feature branch for Claude Code, GitHub Copilot, and C
 | --- | --- |
 | [review-process.md](review-process.md) | The review steps, shared by all platforms |
 | [report-template.md](report-template.md) | The report format |
+| [technologies/](technologies/) | Checks and default commands for [.NET](technologies/dotnet.md) and [React](technologies/react.md) |
 | [config.example.md](config.example.md) | Optional settings for each reviewed repository |
 | [claude/](claude/SKILL.md), [copilot/](copilot/SKILL.md), [cursor/](cursor/SKILL.md) | The `pr-review` skill for each platform |
 
 ## Install
 
-Copy the platform's `SKILL.md` and the two shared files into one skill directory in the repository you want to review:
+Copy the platform's `SKILL.md`, the two shared files, and the `technologies` directory into one skill directory in the repository you want to review:
 
 | Platform | Skill directory |
 | --- | --- |
@@ -27,6 +28,7 @@ $skill = "C:/path/to/your-repo/.claude/skills/pr-review"
 
 New-Item -ItemType Directory -Force $skill
 Copy-Item "$source/claude/SKILL.md", "$source/review-process.md", "$source/report-template.md" $skill
+Copy-Item -Recurse -Force "$source/technologies" $skill
 ```
 
 For another platform, change `claude/SKILL.md` and the skill directory. Copy the files again to pick up updates.
@@ -55,5 +57,5 @@ The checks execute code from the branch, so review untrusted branches in an isol
 ## Extend
 
 - **One repository:** edit its `.pr-review/config.md`.
-- **A technology:** add a file such as `technologies/dotnet.md` beside `review-process.md`, and copy the `technologies` directory into the skill directory. The process reads the files that match the changed code.
+- **A technology:** add a file to `technologies/`, using an existing one as a model. The process reads the files that match the changed code.
 - **Every review:** edit `review-process.md` or `report-template.md`. Keep platform `SKILL.md` files limited to platform differences.

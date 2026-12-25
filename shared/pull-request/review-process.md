@@ -48,7 +48,7 @@ Do not guess at the contents of a work item you could not read.
 
 ## 3. Run validations
 
-Take commands from the config. If a check is not configured, find its command in the CI pipeline definition, then in the project's manifests, scripts, and contributing docs.
+Take commands from the config. If a check is not configured, find its command in the CI pipeline definition, then in the project's manifests, scripts, and contributing docs. As a last resort, use the default command in the matching file in `technologies/`, if there is one.
 
 | Check | Purpose |
 | --- | --- |
@@ -110,7 +110,7 @@ Read enough surrounding code (callers, callees, types, and tests) to judge each 
 - **Tests:** new behavior and failure cases are covered, and the tests would fail if the code were wrong.
 - **Maintainability:** duplication, dead code, unclear names, missing documentation.
 
-**Technology guidance.** If a `technologies/` directory exists beside this document, read the files that match the changed code.
+**Technology guidance.** If a `technologies/` directory exists beside this document, read the files that match the changed code. Their lists are prompts for where to look, not findings: each one still needs evidence in the diff. If they conflict with the repository's standards, the repository wins.
 
 ## 6. Verify findings
 
