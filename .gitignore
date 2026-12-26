@@ -1,0 +1,12 @@
+# Downloaded tool archives (the unzipped folder is what gets committed)
+static-tools/*.zip
+
+# Flowmap: extractor build output and optional local TypeScript install
+static-tools/flowmap/extractor/bin/
+static-tools/flowmap/extractor/obj/
+node_modules/
+
+# Flowmap: generated maps (contain names, paths and SQL from the mapped code)
+flowmap.html
+static-tools/flowmap/sample.html
+*.report.txt
