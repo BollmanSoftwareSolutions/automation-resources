@@ -1,0 +1,293 @@
+// React scanner. Uses the TypeScript compiler already present in your repo's node_modules.
+import { createRequire } from 'node:module';
+import fs from 'node:fs';
+import path from 'node:path';
+
+export function loadTs(uiDir, kitDir) {
+  const tried = [];
+  for (const base of [uiDir, kitDir]) {
+    for (let d = path.resolve(base); ; d = path.dirname(d)) {
+      try {
+        const ts = createRequire(path.join(d, 'x.js'))('typescript');
+        if (typeof ts.createProgram === 'function' && ts.SyntaxKind) return ts;
+        tried.push(`${ts.version} in ${d} has no JavaScript API`);
+      } catch { /* keep looking */ }
+      if (d === path.dirname(d)) break;
+    }
+  }
+  throw new Error('TypeScript compiler not found' + (tried.length ? ` (${tried[0]})` : '') + `.\nRun "npm install" in the UI project, or "npm install typescript@5" in ${kitDir}.`);
+}
+
+export function scanUi(uiDir, ts) {
+  uiDir = path.resolve(uiDir);
+  const files = [];
+  (function walk(d) {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const f = path.join(d, e.name);
+      if (e.isDirectory()) { if (!/^(node_modules|dist|build|coverage|public|\..*|__tests__|__mocks__|e2e|cypress)$/.test(e.name)) walk(f); }
+      else if (/\.(tsx?|jsx?)$/.test(e.name) && !/\.(test|spec|stories|d)\.\w+$|\.config\.\w+$/.test(e.name)) files.push(f);
+    }
+  })(uiDir);
+  let opts = {};
+  for (const c of ['tsconfig.app.json', 'tsconfig.json', 'jsconfig.json']) {
+    const f = path.join(uiDir, c);
+    if (!fs.existsSync(f)) continue;
+    const r = ts.readConfigFile(f, ts.sys.readFile);
+    if (r.config) opts = ts.parseJsonConfigFileContent(r.config, ts.sys, uiDir).options;
+    if (opts.paths) break;
+  }
+  const program = ts.createProgram(files, { ...opts, allowJs: true, checkJs: false, noEmit: true, skipLibCheck: true, types: [], noLib: true, jsx: ts.JsxEmit.Preserve, composite: false, incremental: false });
+  const ck = program.getTypeChecker();
+  const K = ts.SyntaxKind;
+  const project = (() => { try { return JSON.parse(fs.readFileSync(path.join(uiDir, 'package.json'))).name || 'ui'; } catch { return path.basename(uiDir); } })();
+  const nodes = {}, entries = [], ids = new Map(), warnings = new Set();
+  const isFn = n => n && (ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n));
+  const txt = (n, m = 110) => { const s = n.getText().replace(/\s+/g, ' '); return s.length > m ? s.slice(0, m - 1) + '…' : s; };
+  const line = n => n.getSourceFile().getLineAndCharacterOfPosition(n.getStart()).line + 1;
+  const rel = n => path.relative(uiDir, n.getSourceFile().fileName).replace(/\\/g, '/');
+  const strip = e => { while (e && (ts.isParenthesizedExpression(e) || ts.isAwaitExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e) || (ts.isSatisfiesExpression && ts.isSatisfiesExpression(e)))) e = e.expression; return e; };
+  const calleeName = c => { const e = strip(c.expression); return ts.isPropertyAccessExpression(e) ? e.name.text : ts.isIdentifier(e) ? e.text : ''; };
+
+  function decl(e) {
+    e = strip(e); if (!e) return null;
+    let s = ck.getSymbolAtLocation(ts.isPropertyAccessExpression(e) ? e.name : e);
+    if (s && ts.isIdentifier(e) && e.parent && ts.isShorthandPropertyAssignment(e.parent)) s = ck.getShorthandAssignmentValueSymbol(e.parent);
+    if (s && s.flags & ts.SymbolFlags.Alias) { try { s = ck.getAliasedSymbol(s); } catch { } }
+    const d = s?.declarations?.find(q => isFn(q) || ts.isVariableDeclaration(q) || ts.isPropertyAssignment(q) || ts.isPropertyDeclaration(q) || ts.isBindingElement(q) || ts.isParameter(q) || ts.isExportAssignment(q) || ts.isShorthandPropertyAssignment(q));
+    if (d && ts.isShorthandPropertyAssignment(d)) { const v = ck.getShorthandAssignmentValueSymbol(d); return v?.valueDeclaration ?? v?.declarations?.[0] ?? null; }
+    if (d && ts.isExportAssignment(d)) return ts.isIdentifier(d.expression) ? decl(d.expression) : d;
+    return d ?? null;
+  }
+  // declaration -> the function it stands for (unwraps useCallback, memo, createAsyncThunk ...)
+  function fnOf(d) {
+    if (!d) return null;
+    if (isFn(d)) return d;
+    const i = strip(d.initializer);
+    if (isFn(i)) return i;
+    if (i && ts.isCallExpression(i) && !/^use(Query|Mutation|InfiniteQuery|State|Reducer)$/.test(calleeName(i))) return i.arguments.map(strip).find(isFn) ?? null;
+    if (i && ts.isIdentifier(i)) return fnOf(decl(i));
+    return null;
+  }
+  const nameOf = f => {
+    if (f.name) return f.name.getText();
+    let p = f.parent; while (p && (ts.isCallExpression(p) || ts.isParenthesizedExpression(p))) p = p.parent;
+    return p?.name?.getText?.() ?? (p && ts.isExportAssignment(p) ? path.basename(rel(f)).replace(/\.\w+$/, '') : '(inline)');
+  };
+
+  // Best-effort constant evaluation for URLs. env maps parameter names to known values.
+  function ev(e, env, d = 0) {
+    e = strip(e); if (!e || d > 10) return null;
+    if (ts.isStringLiteralLike(e)) return e.text;
+    if (ts.isTemplateExpression(e)) return e.head.text + e.templateSpans.map(s => { const v = ev(s.expression, env, d + 1); return (typeof v === 'string' ? v : `{${txt(s.expression, 40)}}`) + s.literal.text; }).join('');
+    if (ts.isBinaryExpression(e)) {
+      const k = e.operatorToken.kind;
+      if (k === K.PlusToken) { const a = ev(e.left, env, d + 1), b = ev(e.right, env, d + 1); return typeof a !== 'string' && typeof b !== 'string' ? null : (typeof a === 'string' ? a : `{${txt(e.left, 30)}}`) + (typeof b === 'string' ? b : `{${txt(e.right, 30)}}`); }
+      if (k === K.BarBarToken || k === K.QuestionQuestionToken) { const a = ev(e.left, env, d + 1); return a || (/env\b/.test(e.left.getText()) ? '' : ev(e.right, env, d + 1)); }
+    }
+    if (ts.isConditionalExpression(e)) return ev(e.whenTrue, env, d + 1) ?? ev(e.whenFalse, env, d + 1);
+    if (/^(import\.meta\.env|process\.env|window\.\w*(config|env)\w*)\b/i.test(e.getText())) return '';
+    if (ts.isObjectLiteralExpression(e)) return { obj: e, env };
+    if (ts.isCallExpression(e)) {
+      if (/^(encodeURIComponent|String)$/.test(e.expression.getText())) return `{${txt(e.arguments[0], 40)}}`;
+      const f = fnOf(decl(e.expression)); if (!f) return null;
+      const r = f.body && !ts.isBlock(f.body) ? f.body : f.body?.statements.find(ts.isReturnStatement)?.expression;
+      return r ? ev(r, bind(f, e.arguments, env), d + 1) : null;
+    }
+    if (ts.isIdentifier(e) || ts.isPropertyAccessExpression(e)) {
+      if (ts.isIdentifier(e) && env && e.text in env) return env[e.text];
+      const q = decl(e); if (!q || ts.isParameter(q)) return null;
+      if (q.initializer && !ts.isBindingElement(q)) return ev(q.initializer, null, d + 1);
+    }
+    return null;
+  }
+  function bind(f, args, env) {
+    const o = {};
+    f.parameters.forEach((p, i) => {
+      const v = args[i] ? ev(args[i], env) : p.initializer ? ev(p.initializer, null) : null;
+      if (ts.isIdentifier(p.name)) o[p.name.text] = v;
+      else if (ts.isObjectBindingPattern(p.name) && v?.obj) for (const b of p.name.elements) o[b.name.getText()] = prop(v, (b.propertyName ?? b.name).getText());
+    });
+    return o;
+  }
+  function propNode(o, k) { return o?.obj?.properties.find(p => p.name?.getText().replace(/['"]/g, '') === k) ?? null; }
+  function prop(o, k) {
+    const p = propNode(o, k);
+    if (p) return ts.isShorthandPropertyAssignment(p) ? (o.env?.[k] ?? null) : ev(p.initializer, o.env);
+    for (const s of o?.obj?.properties ?? []) if (ts.isSpreadAssignment(s)) { const v = ev(s.expression, o.env); if (v?.obj) { const r = prop(v, k); if (r) return r; } }
+    return null;
+  }
+
+  const join = (b, u) => /^https?:/.test(u) || !b ? u : b.replace(/\/$/, '') + '/' + u.replace(/^\//, '');
+  function http(c, env) {
+    const e = strip(c.expression), n = calleeName(c), a = c.arguments;
+    const looks = u => typeof u === 'string' && (u.includes('/') || u === '');
+    if (ts.isIdentifier(e) && n === 'fetch' && !fnOf(decl(e))) {
+      const u = ev(a[0], env), o = a[1] ? ev(a[1], env) : null, m = prop(o, 'method');
+      return [(typeof m === 'string' ? m : 'GET').toUpperCase(), looks(u) ? u : `{${txt(a[0], 50)}}`];
+    }
+    if (ts.isPropertyAccessExpression(e) && /^(get|post|put|patch|delete|del|request)$/i.test(n) && a.length) {
+      if (fnOf(decl(e))) return null;
+      const d = decl(e.expression), i = strip(d?.initializer);
+      const base = i && ts.isCallExpression(i) && /create|extend/.test(calleeName(i)) ? prop(ev(i.arguments[0], null), 'baseURL') ?? prop(ev(i.arguments[0], null), 'prefixUrl') : null;
+      if (n === 'request') { const o = ev(a[0], env), u = prop(o, 'url'); return u ? [(prop(o, 'method') || 'GET').toUpperCase(), join(base, u), true] : null; }
+      const u = ev(a[0], env);
+      if (!(looks(u) || base != null && typeof u === 'string') || (!base && !/axios|api|http|client|ky|instance/i.test(e.expression.getText()) && !/^(\/|https?:)/.test(u))) return null;
+      return [n === 'del' ? 'DELETE' : n.toUpperCase(), join(base, u), true];
+    }
+    if (ts.isIdentifier(e) && (n === 'axios' || n === 'ky')) {
+      const o = ev(a[0], env); if (typeof o === 'string') return ['GET', o, true];
+      const u = prop(o, 'url'); return u ? [(prop(o, 'method') || 'GET').toUpperCase(), u, true] : null;
+    }
+    return null;
+  }
+
+  function nodeFor(f, env, kind) {
+    const urlish = Object.entries(env ?? {}).filter(([, v]) => typeof v === 'string' && v.includes('/') || v?.obj && propNode(v, 'method') || v?.obj && propNode(v, 'url'));
+    const key = f.getSourceFile().fileName + f.pos + '|' + urlish.map(([k, v]) => k + (typeof v === 'string' ? v : v.obj.pos + v.obj.getSourceFile().fileName)).join();
+    if (ids.has(key)) return ids.get(key);
+    const id = 'u' + (ids.size + 1); ids.set(key, id);
+    const nm = nameOf(f), n = nodes[id] = { n: nm, k: kind ?? (/^use[A-Z]/.test(nm) ? 'hook' : /^[A-Z]/.test(nm) ? 'component' : 'fn'), p: project, ty: path.basename(rel(f)), f: rel(f), l: line(f) };
+    if (n.k !== 'component') { const a = f.parameters.map(p => [txt(p.name, 30), null]); if (a.length) n.a = a; }
+    if (n.k !== 'component' && n.k !== 'hook') n.b = body(f, env);
+    return id;
+  }
+  function body(f, env) { const o = []; if (!f.body) return o; ts.isBlock(f.body) ? f.body.statements.forEach(s => V(s, o, env)) : ret(f.body, o, env, f.body); return o; }
+  function ret(e, o, env, at) { const from = o.length; if (e) V(e, o, env); if (o.length > from && o.at(-1).c && ts.isCallExpression(strip(e))) o.at(-1).rv = true; o.push({ ret: e ? txt(e) : '', l: line(at) }); }
+  const sub = (n, env) => { const o = []; if (n) V(n, o, env); return o; };
+  const nm = (o, from, v) => { for (let i = o.length - 1; i >= from; i--) if (o[i].c || o[i].h) { o[i].v = v; return; } };
+
+  function V(n, o, env) {
+    if (!n || isFn(n) || ts.isTypeNode(n) || ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n) || ts.isJsxFragment(n)) return;
+    if (ts.isIfStatement(n)) { V(n.expression, o, env); const t = sub(n.thenStatement, env), e = sub(n.elseStatement, env); if (t.length || e.length) o.push({ if: txt(n.expression), l: line(n), t, ...(e.length && { e }) }); return; }
+    if (ts.isConditionalExpression(n)) { V(n.condition, o, env); const t = sub(n.whenTrue, env), e = sub(n.whenFalse, env); if (t.length || e.length) o.push({ if: txt(n.condition), l: line(n), t, ...(e.length && { e }) }); return; }
+    if (ts.isBinaryExpression(n) && [K.AmpersandAmpersandToken, K.BarBarToken, K.QuestionQuestionToken].includes(n.operatorToken.kind)) {
+      V(n.left, o, env); const t = sub(n.right, env);
+      if (t.length) o.push({ if: (n.operatorToken.kind === K.AmpersandAmpersandToken ? '' : 'not ') + txt(n.left, 60), l: line(n), t }); return;
+    }
+    if (ts.isTryStatement(n)) { const b = sub(n.tryBlock, env); if (b.length) o.push({ try: b, l: line(n), ...(n.catchClause && { ca: [{ n: 'Exception', l: line(n.catchClause), b: sub(n.catchClause.block, env) }] }) }); V(n.finallyBlock, o, env); return; }
+    if (ts.isReturnStatement(n)) return ret(n.expression, o, env, n);
+    if (ts.isThrowStatement(n)) { V(n.expression, o, env); o.push({ thr: ts.isNewExpression(n.expression) ? n.expression.expression.getText() : 'Error', x: txt(n.expression), l: line(n) }); return; }
+    if (ts.isIterationStatement(n, false)) { if (n.expression) V(n.expression, o, env); const b = sub(n.statement, env); if (b.length) o.push({ lp: 'loop ' + txt(n.expression ?? n.condition ?? n, 50), l: line(n), b }); return; }
+    if (ts.isSwitchStatement(n)) { const cs = n.caseBlock.clauses.map(c => { const b = []; c.statements.forEach(s => V(s, b, env)); return { n: c.expression ? txt(c.expression, 40) : 'default', b }; }); if (cs.some(c => c.b.length)) o.push({ sw: txt(n.expression), l: line(n), cs }); return; }
+    if (ts.isVariableDeclaration(n)) { const f = o.length; V(n.initializer, o, env); if (n.initializer) nm(o, f, txt(n.name, 40)); return; }
+    if (ts.isCallExpression(n)) return call(n, o, env);
+    ts.forEachChild(n, c => V(c, o, env));
+  }
+
+  const optFn = (o, k) => { const p = propNode(o, k); if (!p) return null; if (isFn(p)) return p; const i = ts.isShorthandPropertyAssignment(p) ? null : strip(p.initializer); return isFn(i) ? i : i && fnOf(decl(i)); };
+  // useMutation({...}) or useMutation(fn, {...})
+  function queryParts(c) {
+    const a = c.arguments.map(q => ev(q, null)); const o = a.find(q => q?.obj);
+    const direct = c.arguments.map(strip).map(q => isFn(q) ? q : ts.isIdentifier(q) ? fnOf(decl(q)) : null).find(Boolean);
+    return { main: optFn(o, 'mutationFn') ?? optFn(o, 'queryFn') ?? direct, after: ['onSuccess', 'onSettled'].map(k => optFn(o, k)).filter(Boolean), err: optFn(o, 'onError') };
+  }
+  // RTK Query: useGetOrderQuery -> endpoints.getOrder
+  let rtk = null;
+  function rtkEndpoint(hook) {
+    const m = /^use(Lazy)?([A-Z]\w*?)(Query|Mutation)$/.exec(hook); if (!m) return null;
+    if (!rtk) {
+      rtk = {};
+      for (const sf of program.getSourceFiles()) if (!sf.isDeclarationFile) (function w(n, base) {
+        if (ts.isCallExpression(n) && calleeName(n) === 'fetchBaseQuery') rtk.$base = prop(ev(n.arguments[0], null), 'baseUrl') ?? '';
+        if (ts.isPropertyAssignment(n)) { const i = strip(n.initializer); if (i && ts.isCallExpression(i) && /^(query|mutation)$/.test(calleeName(i)) && ts.isPropertyAccessExpression(i.expression)) rtk[n.name.getText()] = i; }
+        ts.forEachChild(n, w);
+      })(sf);
+    }
+    const c = rtk[m[2][0].toLowerCase() + m[2].slice(1)]; if (!c) return null;
+    const q = optFn(ev(c.arguments[0], null), 'query'); if (!q) return null;
+    const r = q.body && !ts.isBlock(q.body) ? q.body : q.body?.statements.find(ts.isReturnStatement)?.expression;
+    const v = ev(r, {}); const u = typeof v === 'string' ? v : prop(v, 'url');
+    return u ? [((typeof v !== 'string' && prop(v, 'method')) || 'GET').toUpperCase(), join(rtk.$base, u), true] : null;
+  }
+  function hookVar(e) { // variable that came from useMutation / RTK / useState
+    e = strip(e); const isMut = ts.isPropertyAccessExpression(e) && /^mutate(Async)?$/.test(e.name.text);
+    const d = decl(isMut ? e.expression : e); if (!d) return null;
+    const vd = ts.isBindingElement(d) ? d.parent.parent : d;
+    const i = strip(vd.initializer); if (!i || !ts.isCallExpression(i)) return null;
+    return { c: i, name: calleeName(i), idx: ts.isBindingElement(d) && ts.isArrayBindingPattern(d.parent) ? d.parent.elements.indexOf(d) : -1, isMut, bound: ts.isBindingElement(d) ? (d.propertyName ?? d.name).getText() : '' };
+  }
+  function runParts(p, o, args, env, at) {
+    const inner = []; if (p.main) inner.push({ c: nodeFor(p.main, bind(p.main, args, env)), l: line(at) });
+    p.after.forEach(f => inner.push({ c: nodeFor(f, {}), l: line(f), via: 'onSuccess' }));
+    p.err ? o.push({ try: inner, l: line(at), ca: [{ n: 'Exception', l: line(p.err), b: [{ c: nodeFor(p.err, {}), l: line(p.err), via: 'onError' }] }] }) : o.push(...inner);
+  }
+
+  function call(c, o, env) {
+    const e = strip(c.expression), n = calleeName(c);
+    if (ts.isPropertyAccessExpression(e)) V(e.expression, o, env);
+    const h = http(c, env); const lam = [];
+    for (const a of c.arguments) { const s = strip(a); if (isFn(s)) { if (!/^(setTimeout|addEventListener|useEffect)$/.test(n) || n === 'setTimeout') lam.push(...body(s, {}).filter(i => i.ret === undefined)); } else V(a, o, env); }
+    if (h) { o.push({ h, l: line(c) }); return; }
+    const hv = hookVar(e);
+    if (hv) {
+      if (hv.name === 'useState' && hv.idx === 1) {
+        const a = strip(c.arguments[0]);
+        if (a && !ts.isLiteralExpression(a) && ![K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(a.kind)) {
+          const comp = nameOf(owner(hv.c)), key = 'state' + hv.c.getSourceFile().fileName + hv.c.pos;
+          if (!ids.has(key)) { const id = 'u' + (ids.size + 1); ids.set(key, id); nodes[id] = { n: hv.c.parent.name.elements[0]?.name?.getText() ?? 'state', k: 'state', p: project, ty: comp + ' state', f: rel(hv.c), l: line(hv.c) }; }
+          o.push({ c: ids.get(key), l: line(c), op: n, w: txt(a, 60) });
+        }
+        return;
+      }
+      if (/^useMutation$/.test(hv.name) && (hv.isMut || /^mutate/.test(hv.bound))) return runParts(queryParts(hv.c), o, c.arguments, env, c);
+      const r = hv.idx === 0 || hv.isMut ? rtkEndpoint(hv.name) : null; if (r) { o.push({ h: r, l: line(c) }); return; }
+      // function returned from a custom hook, e.g. const { save } = useOrders()
+      if (hv.bound && /^use[A-Z]/.test(hv.name)) {
+        const hf = fnOf(decl(hv.c.expression)); const r2 = hf?.body && ts.isBlock(hf.body) ? hf.body.statements.find(ts.isReturnStatement)?.expression : hf?.body;
+        const ob = strip(r2); const p = ob && ts.isObjectLiteralExpression(ob) ? ob.properties.find(q => q.name?.getText() === hv.bound) : null;
+        const d = p && (isFn(p) ? p : ts.isShorthandPropertyAssignment(p) ? ck.getShorthandAssignmentValueSymbol(p)?.valueDeclaration : isFn(strip(p.initializer)) ? strip(p.initializer) : decl(p.initializer));
+        const f = fnOf(d); if (f) { o.push({ c: nodeFor(f, bind(f, c.arguments, env)), l: line(c), via: hv.name }); return; }
+        const pe = p && ts.isPropertyAssignment(p) ? strip(p.initializer) : null, hv2 = pe && hookVar(pe);
+        if (hv2?.name === 'useMutation') return runParts(queryParts(hv2.c), o, c.arguments, env, c);
+      }
+    }
+    const f = fnOf(decl(e));
+    if (f && !/^use[A-Z]/.test(n)) { o.push({ c: nodeFor(f, bind(f, c.arguments, env)), l: line(c), ...(lam.length && { lam }) }); return; }
+    if (f && env === HOOK) return;
+    if (/^(then|finally|forEach|map|all|dispatch|setTimeout|startTransition|unwrap)$/.test(n) || lam.length) o.push(...lam);
+  }
+  const HOOK = Object.freeze({});
+  function owner(n) { let f = null; for (let p = n.parent; p; p = p.parent) if (isFn(p)) { f = p; if (/^([A-Z]|use[A-Z])/.test(nameOf(p))) return p; } return f ?? n.getSourceFile().statements[0]; }
+
+  // work that runs when a component or hook mounts
+  function onLoad(f, depth = 0, seen = new Set()) {
+    const o = []; if (depth > 6 || seen.has(f)) return o; seen.add(f);
+    (function w(n) {
+      if (n !== f && isFn(n)) return;
+      if (ts.isCallExpression(n)) {
+        const nm = calleeName(n);
+        if (/^use(Layout)?Effect$/.test(nm)) { const g = strip(n.arguments[0]); if (isFn(g)) o.push(...body(g, {}).filter(i => i.ret === undefined)); return; }
+        if (/^use(Suspense)?(Infinite)?Query$/.test(nm) && !fnOf(decl(n.expression))) { const p = queryParts(n); if (p.main) o.push({ c: nodeFor(p.main, {}), l: line(n), via: nm }); return; }
+        const r = /^use[A-Z]\w*Query$/.test(nm) && !/^useLazy/.test(nm) ? rtkEndpoint(nm) : null; if (r) { o.push({ h: r, l: line(n) }); return; }
+        if (/^use[A-Z]/.test(nm)) { const g = fnOf(decl(n.expression)); if (g) { const b = onLoad(g, depth + 1, seen); if (b.length) { const id = nodeFor(g, {}, 'hook'); nodes[id].b = b; o.push({ c: id, l: line(n) }); } return; } }
+      }
+      ts.forEachChild(n, w);
+    })(f.body ?? f);
+    return o;
+  }
+
+  for (const sf of program.getSourceFiles()) {
+    if (sf.isDeclarationFile || !files.some(f => path.resolve(sf.fileName) === f)) continue;
+    (function w(n) {
+      if (isFn(n) && /^[A-Z]/.test(nameOf(n)) && !ts.isMethodDeclaration(n)) {
+        const b = onLoad(n);
+        if (b.length) { const id = 'u' + (ids.size + 1); ids.set('load' + sf.fileName + n.pos, id); nodes[id] = { n: nameOf(n), k: 'component', p: project, ty: path.basename(rel(n)), f: rel(n), l: line(n), b }; entries.push({ id, title: `${nameOf(n)} loads` }); }
+      }
+      if (ts.isJsxAttribute(n) && /^on[A-Z]/.test(n.name.getText()) && n.initializer && ts.isJsxExpression(n.initializer) && n.initializer.expression) {
+        const e = strip(n.initializer.expression), ow = owner(n), comp = nameOf(ow);
+        const el = n.parent.parent, tag = el.tagName.getText();
+        const label = ts.isJsxOpeningElement(el) ? el.parent.children.filter(ts.isJsxText).map(t => t.text.trim()).filter(Boolean).join(' ').slice(0, 30) : '';
+        const o = [];
+        if (isFn(e)) o.push(...body(e, {}).filter(i => i.ret === undefined));
+        else { const f = fnOf(decl(e)); if (f) o.push({ c: nodeFor(f, {}), l: line(n) }); else { const hv = hookVar(e); if (hv?.name === 'useMutation') runParts(queryParts(hv.c), o, [], {}, n); } }
+        if (o.length) {
+          const id = 'u' + (ids.size + 1); ids.set('ev' + sf.fileName + n.pos, id);
+          nodes[id] = { n: `<${tag}> ${n.name.getText()}`, k: 'event', p: project, ty: comp, f: rel(n), l: line(n), b: o };
+          entries.push({ id, title: `${comp}: ${label ? `“${label}”` : `<${tag}>`} ${n.name.getText()}` });
+        }
+      }
+      ts.forEachChild(n, w);
+    })(sf);
+  }
+  return { project, nodes, entries, warnings: [...warnings] };
+}

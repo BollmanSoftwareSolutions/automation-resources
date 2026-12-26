@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Flowmap</title>
+<style>
+:root{--bg:#eceff3;--panel:#fff;--ink:#18222f;--mute:#5a6878;--line:#cfd6df;--soft:#f5f7f9;--go:#0b6bcb;--bad:#c22f3d;--ok:#1b7f4d;--ui:#6a4fc4;--api:#0b6bcb;--redis:#c0392f;--sql:#96650a;--http:#5a6878;--glow:#0b6bcb22}
+@media(prefers-color-scheme:dark){:root{--bg:#10161e;--panel:#18212c;--ink:#e6ecf2;--mute:#97a6b6;--line:#2e3a48;--soft:#131b25;--go:#62acf5;--bad:#f07c86;--ok:#5cc791;--ui:#a994f2;--api:#62acf5;--redis:#ef8078;--sql:#dcae55;--http:#97a6b6;--glow:#62acf533}}
+*{box-sizing:border-box}
+body{margin:0;height:100dvh;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,"Segoe UI",sans-serif;display:grid;grid-template:auto 1fr auto/minmax(0,1fr) 380px;grid-template-areas:"head head" "map side" "play side";overflow:hidden}
+button,select,textarea{font:inherit;color:inherit}
+button{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:6px 11px;cursor:pointer}
+button:hover{border-color:var(--go)}
+:focus-visible{outline:2px solid var(--go);outline-offset:1px}
+header{grid-area:head;display:flex;gap:10px 14px;align-items:center;flex-wrap:wrap;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line)}
+header h1{font-size:15px;margin:0;font-weight:650}
+#flow{flex:1 1 260px;min-width:0;max-width:560px;padding:7px 8px;border:1px solid var(--line);border-radius:6px;background:var(--soft)}
+header label{display:flex;gap:6px;align-items:center;color:var(--mute);cursor:pointer}
+#map{grid-area:map;overflow:auto;position:relative}
+#stage{position:relative;transform-origin:0 0}
+#stage svg{position:absolute;inset:0;pointer-events:none;overflow:visible}
+.lane{position:absolute;top:0;border-right:1px dashed var(--line);padding:12px 14px;font-weight:600}
+.lane i{display:block;font-style:normal;font-weight:400;font-size:12px;color:var(--mute)}
+.node{position:absolute;width:190px;height:52px;text-align:left;padding:6px 10px;border-left:4px solid var(--c);border-radius:6px;background:var(--panel);overflow:hidden;transition:opacity .2s,box-shadow .2s;line-height:1.35}
+.node b,.node span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.node b{font-weight:600}.node span{font-size:12px;color:var(--mute)}
+.node.later{opacity:.45}.node.on{border-color:var(--c);box-shadow:0 0 0 3px var(--glow)}.node.err{--c:var(--bad)!important;border-color:var(--bad)}
+.node.sql,.node.redis{border-radius:14px}
+.edge{fill:none;stroke:var(--line);stroke-width:1.5}.edge.done{stroke:var(--mute)}.edge.on{stroke:var(--go);stroke-width:2.5}.edge.on.bad{stroke:var(--bad)}
+#chip{position:absolute;z-index:3;transform:translate(-50%,-50%);background:var(--go);color:var(--bg);padding:3px 9px;border-radius:12px;font-size:12px;font-weight:600;white-space:nowrap;max-width:200px;overflow:hidden;text-overflow:ellipsis;pointer-events:none;display:none}
+#chip.bad{background:var(--bad)}
+#play{grid-area:play;display:flex;gap:8px;align-items:center;padding:10px 16px;background:var(--panel);border-top:1px solid var(--line)}
+#play input{flex:1;min-width:40px;accent-color:var(--go)}
+#go{background:var(--go);color:var(--bg);border-color:var(--go);font-weight:600;min-width:70px}
+#pos{font-variant-numeric:tabular-nums;color:var(--mute);white-space:nowrap}
+aside{grid-area:side;background:var(--panel);border-left:1px solid var(--line);display:flex;flex-direction:column;min-height:0;min-width:0}
+nav{display:flex;border-bottom:1px solid var(--line)}
+nav button{flex:1;border:0;border-bottom:2px solid transparent;border-radius:0;padding:10px 4px;color:var(--mute);background:none}
+nav button[aria-selected=true]{color:var(--ink);border-color:var(--go);font-weight:600}
+#body{overflow:auto;padding:16px;flex:1}
+#body h2{font-size:17px;line-height:1.3;margin:0 0 6px;overflow-wrap:anywhere}
+.sub{color:var(--mute);margin:0 0 12px;overflow-wrap:anywhere}
+.code,pre,textarea{font:12.5px/1.5 ui-monospace,Consolas,Menlo,monospace}
+pre,textarea{margin:0;background:var(--soft);border:1px solid var(--line);border-radius:6px;padding:10px;white-space:pre-wrap;overflow-wrap:anywhere;width:100%}
+textarea{min-height:170px;resize:vertical}
+.pl{margin:14px 0}.pl>div{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:5px;color:var(--mute)}
+.pl>div button{padding:2px 9px;font-size:12px}
+.pick{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 14px}.pick button[aria-pressed=true]{background:var(--go);border-color:var(--go);color:var(--bg);font-weight:600}
+.danger{color:var(--bad)}
+.row{display:block;width:100%;text-align:left;border:0;border-radius:4px;background:none;padding:5px 8px;overflow-wrap:anywhere}
+.row:hover{background:var(--soft)}.row.on{background:var(--glow);font-weight:600}.row.bad{color:var(--bad)}
+.dec{padding:10px 0;border-bottom:1px solid var(--line)}.dec .pick{margin:6px 0 0}
+#body ul{padding-left:18px}#body li{margin-bottom:8px;overflow-wrap:anywhere}
+@media(max-width:820px){body{grid-template:auto minmax(0,45fr) auto minmax(0,55fr)/minmax(0,1fr);grid-template-areas:"head" "map" "play" "side"}aside{border-left:0}header{padding:8px 12px}header h1{display:none}#play{padding:8px 12px;gap:6px}#play button{padding:8px 10px}#flow{flex-basis:100%}#speed{display:none}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header><h1 id="title"></h1><select id="flow" aria-label="Flow"></select>
+<label><input type="checkbox" id="all"> Show helper functions</label>
+<label><input type="checkbox" id="fit"> Fit to window</label></header>
+<div id="map"><div id="stage"></div></div>
+<div id="play"><button id="first" aria-label="Restart">⏮</button><button id="back" aria-label="Previous step">◀</button><button id="go">Play</button><button id="next" aria-label="Next step">▶</button>
+<input type="range" id="seek" min="0" aria-label="Step"><span id="pos"></span>
+<select id="speed" aria-label="Speed"><option value="2200">Slow</option><option value="1300" selected>Normal</option><option value="600">Fast</option></select></div>
+<aside><nav role="tablist"><button role="tab" data-t="step">Step</button><button role="tab" data-t="trace">Trace</button><button role="tab" data-t="paths">Paths</button><button role="tab" data-t="notes">Notes</button></nav><div id="body"></div></aside>
+<script id="flow-data" type="application/json">null</script>
+<script>
+const D=JSON.parse(document.getElementById('flow-data').textContent);
+const $=i=>document.getElementById(i),esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let Z=1,cur=0,at=0,tab='step',dec={},faults={},steps=[],decs=[],timer=null,pos={},editing=null,anim=0;
+const N=D?.nodes??{},S=D?.samples??{};
+const label=id=>{const n=N[id];return n.ep??((n.ty&&n.k==='fn'&&!/\.\w+$/.test(n.ty)?n.ty+'.':'')+n.n)};
+const isData=n=>n.k==='sql'||n.k==='redis'||n.k==='http';
+
+/* ---------- simulator: walks the mapped code and emits steps ---------- */
+function simulate(entry){
+  const out=[],seen=[];let status=200;const all=$('all').checked,LIMIT=1500;
+  const seenDec=new Set();
+  // UI parameters have no runtime types here, so borrow them from the endpoint this flow calls
+  let ep=null;(function find(id,d,v){if(ep||d>12||v.has(id))return;v.add(id);if(N[id].ep){ep=N[id];return}walk(N[id].b,i=>i.c&&find(i.c,d+1,v))})(entry,0,new Set());
+  const bodyArg=ep?.a?.find(a=>S[a[1]]&&typeof S[a[1]]==='object');
+  const uiVal=n=>{const h=ep?.a?.find(a=>a[0].toLowerCase()===n.toLowerCase());if(h)return{t:h[1],v:S[h[1]]};if(bodyArg&&/body|data|payload|request|values|dto|input|command|order|form/i.test(n))return{t:bodyArg[1],v:S[bodyArg[1]]};return null};
+  const val=t=>t==null||!(t in S)?null:{t,v:S[t]};
+  const push=s=>{if(out.length<LIMIT)out.push(s)};
+  const last=l=>l?.[l.length-1];
+  const exits=l=>{const z=last(l);return !!z&&(z.ret!==undefined||z.thr!==undefined||(z.if&&z.e&&exits(z.t)&&exits(z.e)))};
+  const bad=l=>{const z=last(l);return !!z&&(z.thr!==undefined||z.nul||z.st>=400)};
+  const key=(f,i)=>f.id+'|'+i.l+'|'+(i.if??i.sw);
+  function decide(f,i,rest){
+    const k=key(f,i);if(k in dec)return dec[k];
+    if(/^!\s*\w+\.ok\b/.test(i.if))return status>=400;
+    if(/^\w+\.ok\b/.test(i.if))return status<400;
+    if(f.nul&&i.on)return i.nt;
+    const a=exits(i.t),b=exits(i.e);
+    if(a&&b)return !bad(i.t);
+    if(a){if(bad(i.t))return false;return bad(rest)}
+    return true;
+  }
+  function call(i,f,rest,prev){
+    const n=N[i.c];if(!n)return{};
+    const fk=f.id+'|'+i.l+'|'+i.c;
+    const ck=i.v&&rest.find(r=>r.if&&r.on===i.v);
+    let nul=!!ck&&decide(f,ck,rest.slice(rest.indexOf(ck)+1))===ck.nt;
+    if(f.nul&&(i.rv||rest.some(r=>r.ret===i.v)))nul=true;
+    if(!all&&!n.io&&!i.net&&!isData(n)){const r=nul?{v:null}:val(i.r)??val(n.r)??{};return{r}}
+    const base={from:f.id,to:i.c,d:f.d,l:i.l,file:N[f.id].f,via:i.via,opts:i.opts,op:i.op,net:i.net};
+    if(n.k==='state'){const v=f.vals[i.w]??f.vals[(i.w??'').replace(/\.(data|json\(\))$/,'')]??(/\bmessage$/.test(i.w??'')&&f.err?{v:f.err}:null);
+      push({...base,k:'state',pl:v?[{n:i.w,...v}]:[],chip:i.op});return{}}
+    if(isData(n)){
+      const write=i.rw==='w'||/INSERT|UPDATE|DELETE|COMMIT|MERGE/.test(i.op??'');
+      push({...base,k:'data',q:i.q,w:i.w,fk,pl:[...(i.w&&f.vals[i.w]?[{n:'value',...f.vals[i.w]}]:[]),...(n.k==='http'&&bodyArg?[]:[])],chip:i.op});
+      if(faults[fk]){const e={sql:'SqlException',redis:'RedisConnectionException',http:'HttpRequestException'}[n.k];push({k:'throw',from:i.c,to:f.id,d:f.d,ex:e,x:'simulated failure',chip:e,fk});return{thr:e,x:'simulated failure'}}
+      let r=nul?{v:null}:val(i.r);
+      if(!r&&i.ser)r={v:'(serialized '+(N[f.id].r??'value')+')'};
+      push({k:'return',from:i.c,to:f.id,d:f.d,pl:r?[{n:'result',...r}]:[],chip:nul?(n.k==='redis'?'miss':'null'):n.k==='redis'&&i.rw==='r'?'hit':write?'done':r?.t?.replace(/^\w+: /,'')??'done',l:i.l,file:N[f.id].f,none:!r,nul,ck:ck&&key(f,ck),fk});
+      return{r:r??undefined};
+    }
+    if(seen.filter(x=>x===i.c).length>1){push({...base,k:'note',msg:'Recursive call, not expanded again'});return{r:val(n.r)??{}}}
+    const args=(n.a??[]).map(([a,t])=>({n:a,...(val(t)??uiVal(a)??(f.vals[a]??{un:true}))}));
+    if(i.via==='onSuccess'&&args[0]&&prev?.out)args[0]={n:args[0].n,...prev.out};
+    if(i.via==='onError'&&args[0])args[0]={n:args[0].n,v:f.err};
+    push({...base,k:'call',fk:i.net?fk:null,pl:args.filter(a=>!a.un),chip:i.net?i.op.split(' ')[0]:args.find(a=>!a.un&&a.t)?.t.replace(/^\w+: /,'')??'call'});
+    if(i.net&&faults[fk]){push({k:'throw',from:i.c,to:f.id,d:f.d,ex:'Network failure',x:'simulated failure',chip:'failed',fk});return{thr:'HttpRequestException',x:'simulated failure'}}
+    const g={id:i.c,d:f.d+1,nul:nul&&!i.net,vals:Object.fromEntries(args.filter(a=>!a.un).map(a=>[a.n,{t:a.t,v:a.v}])),lam:i.lam&&{b:i.lam,f}};
+    if(nul&&i.net)g.nul=true;
+    seen.push(i.c);const z=exec(n.b??[],g);seen.pop();
+    if(z?.thr){
+      if(i.net){status=500;push({k:'return',from:i.c,to:f.id,d:f.d,st:500,chip:'500',bad:true,pl:[],msg:`${z.thr} was not caught here, so the caller gets a 500 unless exception middleware maps it.`});return i.ax?{thr:'HttpError',x:'500'}:{r:{v:null}}}
+      push({k:'throw',from:i.c,to:f.id,d:f.d,ex:z.thr,x:z.x,chip:z.thr});return z;
+    }
+    let r=z?.nul?{v:null}:val(i.r)??z?.r??(z?.st>=400||z?.st===204?null:val(n.r));
+    if(n.ep)status=z?.st??200;
+    push({k:'return',from:i.c,to:f.id,d:f.d,st:n.ep?status:null,bad:n.ep&&status>=400,pl:r?[{n:'result',...r}]:[],none:!r,chip:n.ep?String(status):r?(r.v===null?'null':r.t?.replace(/^\w+: /,'')??'result'):'done',l:i.l,file:N[f.id].f});
+    if(i.net&&status>=400&&i.ax)return{thr:'HttpError',x:String(status)};
+    return{r:r??undefined};
+  }
+  function exec(items,f){
+    let prev;
+    for(let j=0;j<items.length;j++){
+      const i=items[j],rest=items.slice(j+1);if(out.length>=LIMIT)return null;
+      if(i.if){
+        const k=key(f,i),t=decide(f,i,rest);
+        push({k:'branch',from:f.id,to:f.id,d:f.d,key:k,cond:i.if,on:t,l:i.l,file:N[f.id].f,chip:t?'yes':'no'});
+        if(!seenDec.has(k)){seenDec.add(k);decs.push({key:k,cond:i.if,val:t,id:f.id,l:i.l,step:out.length-1})}
+        const z=exec(t?i.t:i.e??[],f);if(z)return z;
+      }else if(i.sw){
+        const k=key(f,i),v=Math.min(dec[k]??0,i.cs.length-1),names=i.cs.map(c=>c.n);
+        push({k:'switch',from:f.id,to:f.id,d:f.d,key:k,cond:i.sw,on:v,names,l:i.l,file:N[f.id].f,chip:names[v]});
+        if(!seenDec.has(k)){seenDec.add(k);decs.push({key:k,cond:i.sw,val:v,names,id:f.id,l:i.l,step:out.length-1})}
+        const z=exec(i.cs[v].b,f);if(z)return z;
+      }else if(i.lp){push({k:'note',from:f.id,to:f.id,d:f.d,l:i.l,file:N[f.id].f,loop:i.lp,chip:'loop'});const z=exec(i.b,f);if(z)return z}
+      else if(i.try){
+        let z=exec(i.try,f);
+        if(z?.thr){
+          const c=(i.ca??[]).find(c=>{const n=c.n.split('.').pop();return n==='Exception'||n===z.thr||n==='DbException'&&z.thr==='SqlException'||n==='RedisException'&&/^Redis/.test(z.thr)});
+          if(c){push({k:'catch',from:f.id,to:f.id,d:f.d,ex:z.thr,as:c.n,l:c.l,file:N[f.id].f,chip:'caught'});f.err=`${z.thr}: ${z.x}`;z=exec(c.b,f)}
+        }
+        if(z)return z;
+      }else if(i.inv){if(f.lam)exec(f.lam.b,f.lam.f)}
+      else if(i.thr!==undefined){push({k:'throw',from:f.id,to:f.id,d:f.d,ex:i.thr,x:i.x,l:i.l,file:N[f.id].f,chip:i.thr});return{thr:i.thr,x:i.x}}
+      else if(i.ret!==undefined){
+        const w=i.ret.replace(/^await /,''),v=val(i.t);
+        let r=i.nul?null:(v??f.vals[w]??f.vals[w.replace(/\.(data|json\(\))$/,'')]??(prev?.rv?prev.out:null));
+        if(f.nul&&!i.st&&(prev?.rv||f.vals[w]?.v===null))return{ret:1,nul:true};
+        if(prev?.rv&&prev.out&&prev.out.v===null&&!i.st)return{ret:1,nul:true};
+        return{ret:1,nul:i.nul,st:i.st,r};
+      }else if(i.c){const z=call(i,f,rest,prev);if(z.thr)return z;if(i.v&&z.r)f.vals[i.v]=z.r;prev={rv:i.rv,out:z.r}}
+    }
+    return null;
+  }
+  decs=[];const n=N[entry],args=(n.a??[]).map(([a,t])=>({n:a,...(val(t)??uiVal(a)??{})})).filter(a=>'v'in a);
+  push({k:'start',from:entry,to:entry,d:0,pl:args,file:n.f,l:n.l,chip:'start'});
+  seen.push(entry);
+  const z=exec(n.b??[],{id:entry,d:0,vals:Object.fromEntries(args.map(a=>[a.n,{t:a.t,v:a.v}]))});
+  const st=n.ep?(z?.thr?500:z?.st??200):null;
+  push({k:'end',from:entry,to:entry,d:0,thr:z?.thr,st,bad:!!z?.thr||st>=400,pl:z?.r?[{n:'result',...z.r}]:[],chip:z?.thr??st??'done'});
+  return out;
+}
+function walk(l,fn){for(const i of l??[]){fn(i);for(const k of['t','e','b','try','lam'])if(Array.isArray(i[k]))walk(i[k],fn);for(const c of[...(i.cs??[]),...(i.ca??[])])walk(c.b,fn)}}
+
+/* ---------- drawing ---------- */
+const LW=246,RH=76,TOP=62;
+const color=n=>n.k==='sql'?'--sql':n.k==='redis'?'--redis':n.k==='http'?'--http':D.flows.some(f=>f.g==='UI'&&N[f.id].p===n.p)?'--ui':'--api';
+function layout(){
+  const lanes=[],next={},order=[];pos={};
+  for(const s of steps)for(const id of[s.from,s.to])if(!order.includes(id))order.push(id);
+  const rank=n=>n.k==='redis'?1:n.k==='sql'?2:n.k==='http'?3:0;
+  for(const id of order){const p=N[id].p;if(!lanes.some(l=>l.p===p))lanes.push({p,r:rank(N[id])})}
+  lanes.sort((a,b)=>a.r-b.r);
+  const first={};for(const s of steps)if(s.from!==s.to&&!(s.to in first))first[s.to]=s.from;
+  const busy=new Set();
+  for(const id of order){const l=lanes.findIndex(z=>z.p===N[id].p),c=pos[first[id]];let r=c?(c.l===l?c.r+1:c.r):0;while(busy.has(l+':'+r))r++;busy.add(l+':'+r);
+    if(c)for(let m=Math.min(l,c.l)+1;m<Math.max(l,c.l);m++){busy.add(m+':'+r);busy.add(m+':'+c.r)} // keep rows clear for edges that cross a lane
+    pos[id]={l,r,x:l*LW+22,y:TOP+r*RH}}
+  const h=Math.max(...Object.values(pos).map(p=>p.y))+90,w=lanes.length*LW+30,kinds={1:'Cache',2:'Database',3:'External HTTP'};
+  const edges=new Map();for(const s of steps)if(s.from!==s.to){const k=[s.from,s.to].sort().join('~');if(!edges.has(k))edges.set(k,(s.k==='return'||s.k==='throw')?[s.to,s.from]:[s.from,s.to])}
+  $('stage').style.cssText=`width:${w}px;height:${h}px;min-height:100%`;Z=$('fit').checked?Math.max(.3,Math.min(1,$('map').clientWidth/w,$('map').clientHeight/h)):1;$('stage').style.zoom=Z;
+  $('stage').innerHTML=lanes.map((l,i)=>`<div class="lane" style="left:${i*LW}px;width:${LW}px;height:max(${h}px,100%)">${esc(l.p)}<i>${kinds[l.r]??(order.some(o=>N[o].p===l.p&&color(N[o])==='--ui')?'React':'.NET project')}</i></div>`).join('')+
+   `<svg>${[...edges].map(([k,[a,b]])=>`<path class="edge" data-k="${k}" data-a="${a}" d="${path(pos[a],pos[b])}"/>`).join('')}</svg>`+
+   order.map(id=>`<button class="node ${N[id].k}" data-id="${id}" style="left:${pos[id].x}px;top:${pos[id].y}px;--c:var(${color(N[id])})" title="${esc(label(id))}"><b>${esc(N[id].n)}</b><span>${esc(N[id].ep??N[id].ty??{sql:'SQL Server',redis:'Redis key',http:'HTTP'}[N[id].k]??'')}</span></button>`).join('')+'<div id="chip"></div>';
+  document.querySelectorAll('.node').forEach(b=>b.onclick=()=>{const id=b.dataset.id;let i=steps.findIndex((s,j)=>j>at&&(s.to===id));if(i<0)i=steps.findIndex(s=>s.to===id);if(i<0)i=steps.findIndex(s=>s.from===id);stop();show(i)});
+}
+function path(a,b){
+  const W=190,H=52;
+  if(a.l===b.l){const x=a.x+W,y1=a.y+H/2,y2=b.y+H/2,k=26+Math.min(18,Math.abs(a.r-b.r)*4);return Math.abs(a.r-b.r)===1?(b.r>a.r?`M${a.x+30},${a.y+H}L${b.x+30},${b.y}`:`M${a.x+30},${a.y}L${b.x+30},${b.y+H}`):`M${x},${y1}C${x+k},${y1} ${x+k},${y2} ${x},${y2}`}
+  const f=b.l>a.l,x1=f?a.x+W:a.x,x2=f?b.x:b.x+W,m=(x1+x2)/2;return `M${x1},${a.y+H/2}C${m},${a.y+H/2} ${m},${b.y+H/2} ${x2},${b.y+H/2}`;
+}
+function paint(move){
+  const s=steps[at],vis=new Set(),done=new Set();
+  steps.slice(0,at+1).forEach(q=>{vis.add(q.from);vis.add(q.to);done.add([q.from,q.to].sort().join('~'))});
+  const isBad=s.k==='throw'||!!s.bad;
+  document.querySelectorAll('.node').forEach(b=>{const id=b.dataset.id;b.classList.toggle('later',!vis.has(id));b.classList.toggle('on',id===s.to);b.classList.toggle('err',isBad&&(id===s.to))});
+  const k=[s.from,s.to].sort().join('~');let e=null;
+  document.querySelectorAll('.edge').forEach(p=>{const on=p.dataset.k===k&&s.from!==s.to;p.classList.toggle('done',done.has(p.dataset.k));p.classList.toggle('on',on);p.classList.toggle('bad',on&&isBad);if(on){e=p;p.parentNode.append(p)}});
+  const c=$('chip');cancelAnimationFrame(anim);c.textContent=s.chip??'';c.className=isBad?'bad':'';c.style.display='block';
+  const put=(x,y)=>{c.style.left=x+'px';c.style.top=y+'px'};
+  if(!e){const p=pos[s.to];put(p.x+95,p.y+54)}
+  else{const L=e.getTotalLength(),rev=e.dataset.a!==s.from,T=matchMedia('(prefers-reduced-motion:reduce)').matches||!move?0:Math.min(650,+$('speed').value*.55),t0=performance.now();
+    const rest=.5;const f=t=>{const u=T?Math.min(1,(t-t0)/T):1,q=T?u*u*(3-2*u):1;const w=T&&u<1?q*.92:rest;const p=e.getPointAtLength(L*(rev?1-w:w));put(p.x,p.y-(u>=1?13:0));if(u<1)anim=requestAnimationFrame(f)};f(t0)}
+  const m=$('map'),q=i=>({x:pos[i].x*Z,y:pos[i].y*Z}),a=q(s.from),b=q(s.to),x0=Math.min(a.x,b.x),x1=Math.max(a.x,b.x)+190,y0=Math.min(a.y,b.y),y1=Math.max(a.y,b.y)+60;
+  const inX=x0>=m.scrollLeft&&x1<=m.scrollLeft+m.clientWidth,inY=y0-TOP+8>=m.scrollTop&&y1<=m.scrollTop+m.clientHeight;
+  if(!inX||!inY)m.scrollTo({left:x1-x0>m.clientWidth?b.x-20:(x0+x1-m.clientWidth)/2,top:y1-y0>m.clientHeight?b.y-60:(y0+y1-m.clientHeight)/2,behavior:move?'smooth':'auto'});
+}
+const verb=s=>{const a=label(s.from),b=label(s.to);switch(s.k){
+  case'start':return N[s.to].ep?`Request arrives at ${b}`:`Starts at ${N[s.to].ty} ${N[s.to].n}`;
+  case'end':return s.thr?`Ends with an unhandled ${s.thr}`:s.st?`Responds ${s.st}`:'Flow complete';
+  case'call':return s.net?`${s.op}`:`${a} calls ${b}`;
+  case'state':return `${a} updates “${N[s.to].n}” on screen`;
+  case'data':return N[s.to].k==='http'?s.op:s.op==='COMMIT'?'SaveChanges commits to the database':`${s.op} on ${b}`;
+  case'return':return s.st?`${b} receives ${s.st}`:s.nul?`${a} returns nothing`:s.none?`${a} finishes`:`${a} returns ${s.chip}`;
+  case'branch':return `${s.cond} → ${s.on?'yes':'no'}`;
+  case'switch':return `${s.cond} → ${s.names[s.on]}`;
+  case'throw':return s.from===s.to?`${a} throws ${s.ex}`:`${s.ex} propagates to ${b}`;
+  case'catch':return `${a} catches ${s.ex}`;
+  case'note':return s.loop??s.msg}return''};
+function pick(k,v,names){const o=names?names.map((n,i)=>[i,n]):[[true,'Yes'],[false,'No']];return `<div class="pick">${o.map(([x,n])=>`<button data-dec="${esc(k)}" data-v="${x}" aria-pressed="${x===v}">${esc(n)}</button>`).join('')}</div>`}
+function side(){
+  document.querySelectorAll('nav button').forEach(b=>b.setAttribute('aria-selected',b.dataset.t===tab));
+  const B=$('body'),s=steps[at];
+  if(tab==='step'){
+    const n=N[s.to];let h=`<h2>${esc(verb(s))}</h2>`;
+    const where=s.file?`${s.file}:${s.l}`:'';
+    h+=`<p class="sub">${esc([s.via&&(s.via==='mediator'?'Dispatched through the mediator':/^I[A-Z]/.test(s.via)?`Through ${s.via}${s.opts>1?` (1 of ${s.opts} implementations)`:''}`:`Through ${s.via}`),s.msg,s.loop&&'Repeats at runtime. Shown once here.'].filter(Boolean).join('. '))}${where?`${s.via||s.msg||s.loop?'<br>':''}<span class="code">${esc(where)}</span>`:''}</p>`;
+    if(s.k==='branch'||s.k==='switch')h+=`<div>Choose which way the simulation goes:</div>`+pick(s.key,s.on,s.names);
+    if(s.k==='return'&&s.ck)h+=`<p class="sub">This result follows from the check just after it. Change it there or under Paths.</p>`;
+    if(s.q)h+=`<div class="pl"><div>${/^EF/.test(s.q)?'EF Core call':'SQL'}</div><pre>${esc(s.q)}</pre></div>`;
+    if(s.w&&!s.pl?.length)h+=`<div class="pl"><div>Value written</div><pre>${esc(s.w)}</pre></div>`;
+    if(s.k==='throw'&&s.x)h+=`<div class="pl"><div>Error</div><pre>${esc(s.x)}</pre></div>`;
+    (s.pl??[]).forEach((p,i)=>{const ed=editing===i;h+=`<div class="pl"><div><span>${esc(p.n)}${p.t?` · ${esc(p.t.replace(/^\w+: /,''))}`:''}</span>${p.t?(ed?`<button data-save="${esc(p.t)}">Save</button>`:`<button data-edit="${i}">Edit data</button>`):''}</div>${ed?`<textarea id="ed" aria-label="Sample data">${esc(JSON.stringify(S[p.t],null,2))}</textarea>`:`<pre>${esc(JSON.stringify(p.v,null,2))}</pre>`}</div>`});
+    if(s.fk&&(s.k==='data'||s.k==='call'||s.k==='throw'))h+=`<button class="danger" data-fault="${esc(s.fk)}">${faults[s.fk]?'Stop simulating this failure':'Simulate a failure here'}</button>`;
+    B.innerHTML=h;
+  }else if(tab==='trace'){B.innerHTML=steps.map((q,i)=>`<button class="row ${i===at?'on':''} ${q.k==='throw'||q.bad?'bad':''}" data-go="${i}" style="padding-left:${8+Math.min(q.d,9)*13}px">${esc(verb(q))}</button>`).join('');B.querySelector('.on')?.scrollIntoView({block:'nearest'})}
+  else if(tab==='paths'){const f=Object.keys(faults);B.innerHTML=`<p class="sub">Each check in this flow, in order. Change one to see the other route.</p>${decs.map(d=>`<div class="dec"><span class="code">${esc(d.cond)}</span><br><span class="sub">${esc(label(d.id))}:${d.l}</span>${pick(d.key,d.val,d.names)}</div>`).join('')||'<p>No checks in this flow.</p>'}<p><button data-reset>Reset to the expected path${f.length?' and clear failures':''}</button></p>`}
+  else B.innerHTML=`<p class="sub">Mapped ${esc(new Date(D.at).toLocaleString())} from source code. Values are generated from your types, not real data.</p>`+(D.warnings.length?`<ul>${D.warnings.map(w=>`<li>${esc(w)}</li>`).join('')}</ul>`:'<p>No gaps were found.</p>');
+}
+$('body').onclick=e=>{const b=e.target.closest('button');if(!b)return;const d=b.dataset;stop();
+  if('dec'in d){dec[d.dec]=d.v==='true'?true:d.v==='false'?false:+d.v;rebuild(d.dec)}
+  else if('fault'in d){faults[d.fault]?delete faults[d.fault]:faults[d.fault]=1;rebuild(null,d.fault)}
+  else if('go'in d)show(+d.go);
+  else if('reset'in d){dec={};faults={};rebuild();show(0)}
+  else if('edit'in d){editing=+d.edit;side()}
+  else if('save'in d){try{S[d.save]=JSON.parse($('ed').value);editing=null;rebuild()}catch(x){b.textContent='Not valid JSON'}}};
+function rebuild(k,fk){const a=at;steps=simulate(D.flows[cur].id);layout();let i=k?steps.findIndex(s=>s.key===k):fk?steps.findIndex(s=>s.fk===fk&&(s.k==='data'||s.k==='call')):a;at=Math.max(0,Math.min(i<0?a:i,steps.length-1));$('seek').max=steps.length-1;show(at,false)}
+function show(i,move=true){if(i!==at)editing=null;at=Math.max(0,Math.min(i,steps.length-1));$('seek').value=at;$('pos').textContent=`${at+1} / ${steps.length}`;paint(move);side()}
+function stop(){clearInterval(timer);timer=null;$('go').textContent='Play'}
+function play(){if(timer)return stop();if(at===steps.length-1)show(0);$('go').textContent='Pause';timer=setInterval(()=>at>=steps.length-1?stop():show(at+1),+$('speed').value)}
+$('go').onclick=play;$('next').onclick=()=>{stop();show(at+1)};$('back').onclick=()=>{stop();show(at-1)};$('first').onclick=()=>{stop();show(0)};
+$('seek').oninput=e=>{stop();show(+e.target.value,false)};$('speed').onchange=()=>{if(timer){stop();play()}};
+$('fit').onchange=()=>{layout();paint(false)};
+$('all').onchange=()=>{stop();rebuild();show(0)};
+$('flow').onchange=e=>{stop();cur=+e.target.value;dec={};faults={};at=0;rebuild();show(0,false)};
+document.querySelector('nav').onclick=e=>{const t=e.target.dataset.t;if(t){tab=t;side()}};
+document.onkeydown=e=>{if(/INPUT|SELECT|TEXTAREA/.test(e.target.tagName))return;if(e.key==='ArrowRight'){stop();show(at+1)}else if(e.key==='ArrowLeft'){stop();show(at-1)}else if(e.key===' '&&e.target.tagName!=='BUTTON'){e.preventDefault();play()}};
+if(!D?.flows?.length){$('stage').innerHTML='<p style="padding:24px">This is the empty viewer. Run flowmap.mjs to create a page with your flows in it.</p>'}
+else{document.title=$('title').textContent=D.title;const g={};D.flows.forEach((f,i)=>(g[f.g]??=[]).push(`<option value="${i}">${esc(f.title)}</option>`));$('flow').innerHTML=Object.entries(g).map(([k,v])=>`<optgroup label="${{UI:'From the UI',API:'API endpoints'}[k]??k}">${v.join('')}</optgroup>`).join('');const s=D.flows.findIndex(f=>/loads$/.test(f.title));cur=Math.max(0,s);$('flow').value=cur;rebuild();show(0,false)}
+</script>
+</body>
+</html>

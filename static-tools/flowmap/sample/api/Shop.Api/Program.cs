@@ -1,0 +1,11 @@
+using Shop.Data;
+using Shop.Services;
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddControllers();
+builder.Services.AddScoped<IOrderRepository, SqlOrderRepository>();
+builder.Services.AddScoped<IOrderService, OrderService>();
+builder.Services.AddSingleton<IOrderCache, RedisOrderCache>();
+builder.Services.AddHttpClient<IPricingClient, PricingClient>(c => c.BaseAddress = new Uri("https://pricing.internal/"));
+var app = builder.Build();
+app.MapControllers();
+app.Run();
