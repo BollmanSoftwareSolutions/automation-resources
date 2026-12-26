@@ -19,6 +19,7 @@ for (const d of [...list.api, ...list.ui]) if (!fs.existsSync(d)) { console.erro
 const out = path.resolve(arg.out ?? 'flowmap.html');
 const ov = arg.overrides ? JSON.parse(fs.readFileSync(arg.overrides, 'utf8')) : {};
 const nodes = {}, samples = {}, endpoints = [], entries = [], warnings = [];
+const cover = { missed: [], unresolved: [], uncalled: [] };
 const tag = (i, pre) => pre ? JSON.parse(JSON.stringify(i), (k, v) => k === 'c' || k === 'id' ? typeof v === 'string' ? pre + v : v : v) : i;
 
 // ---- .NET ----
@@ -47,6 +48,7 @@ list.ui.forEach((dir, i) => {
   const r = scanUi(dir, ts), pre = `w${i}_`;
   for (const [k, v] of Object.entries(r.nodes)) nodes[pre + k] = tag(v, pre);
   warnings.push(...r.warnings); entries.push(...r.entries.map(e => ({ ...tag(e, pre), g: 'UI' })));
+  for (const k in cover) cover[k].push(...r.coverage[k].map(s => list.ui.length > 1 ? `${r.project}: ${s}` : s));
 });
 
 // ---- same table reached through EF ("Orders") and SQL ("dbo.Orders") becomes one node; same key across repos too ----
@@ -128,13 +130,30 @@ for (const id of Object.keys(nodes)) if (!keep.has(id)) delete nodes[id];
 const used = new Set(); for (const n of Object.values(nodes)) { (n.a ?? []).forEach(a => used.add(a[1])); used.add(n.r); each(n.b, i => { used.add(typeof i.t === 'string' ? i.t : null); used.add(i.r); }); }
 for (const k of Object.keys(samples)) if (!used.has(k)) delete samples[k];
 
+// ---- coverage: which endpoints the UI flows reach ----
+let coverage = null;
+if (list.ui.length) {
+  const seen = new Set(), go = flows.filter(f => f.g === 'UI').map(f => f.id);
+  while (go.length) { const id = go.pop(); if (seen.has(id)) continue; seen.add(id); each(nodes[id].b, i => i.c && go.push(i.c)); }
+  const api = flows.map((f, i) => ({ ...f, i })).filter(f => f.g === 'API');
+  coverage = { total: api.length, unreached: api.filter(f => !seen.has(f.id)).map(f => f.i), ...cover };
+}
+
 if (!flows.length) warnings.push('No flows found. Check that the folders are right.');
 warnings.push(...guessed);
 for (const [u, at] of unmatched) warnings.push(`No endpoint matched ${u} (${at}).`);
-const data = { v: 1, title: arg.title ?? 'Flowmap', at: new Date().toISOString(), flows, nodes, samples: { ...samples, ...(ov.samples ?? {}) }, warnings };
+const data = { v: 1, title: arg.title ?? 'Flowmap', at: new Date().toISOString(), flows, nodes, samples: { ...samples, ...(ov.samples ?? {}) }, warnings, coverage };
 const json = JSON.stringify(data);
 const html = fs.readFileSync(path.join(kit, 'viewer.html'), 'utf8').replace(/(<script id="flow-data" type="application\/json">)[\s\S]*?(<\/script>)/, (_, a, b) => a + json.replace(/</g, '\\u003c') + b);
 fs.writeFileSync(out, html);
-const report = [`flows=${flows.length} functions=${Object.keys(nodes).length} endpoints=${endpoints.length} http-linked=${matched} http-unmatched=${unmatched.size}`, ...warnings.map(w => '- ' + w)].join('\n');
-fs.writeFileSync(out.replace(/\.html$/, '') + '.report.txt', report + '\n');
-console.log(`${report}\nWrote ${out} (${Math.round(html.length / 1024)} KB)`);
+const report = [`flows=${flows.length} functions=${Object.keys(nodes).length} endpoints=${endpoints.length} http-linked=${matched} http-unmatched=${unmatched.size}`, ...warnings.map(w => '- ' + w)];
+if (coverage) {
+  const part = (title, l) => { if (l.length) report.push('', `${title}: ${l.length}`, ...l.map(s => '- ' + s)); };
+  report.push('', `Coverage: UI flows reach ${coverage.total - coverage.unreached.length} of ${coverage.total} endpoints`);
+  part('API calls in the UI code that no flow reaches (likely gaps in the map)', cover.missed);
+  part('API functions that look used, but the call could not be followed', cover.unresolved);
+  part('API functions with no caller found (probably unused)', cover.uncalled);
+  part('Endpoints no UI flow reaches', coverage.unreached.map(i => flows[i].title));
+}
+fs.writeFileSync(out.replace(/\.html$/, '') + '.report.txt', report.join('\n') + '\n');
+console.log(`${report.slice(0, 1 + warnings.length).join('\n')}${coverage ? `\nCoverage: UI flows reach ${coverage.total - coverage.unreached.length} of ${coverage.total} endpoints; ${cover.missed.length + cover.unresolved.length} API calls in the UI code are not in any flow. Details are in the report.` : ''}\nWrote ${out} (${Math.round(html.length / 1024)} KB)`);
