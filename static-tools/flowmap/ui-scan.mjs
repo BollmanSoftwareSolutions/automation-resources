@@ -78,6 +78,7 @@ export function scanUi(uiDir, ts) {
   // declaration -> the function it stands for (unwraps useCallback, memo, createAsyncThunk ...)
   function fnOf(d) {
     if (!d) return null;
+    if (d.getSourceFile().isDeclarationFile) return null; // a package's typings, e.g. useQuery: there is no code to follow
     if (isFn(d)) return d;
     const i = strip(d.initializer);
     if (isFn(i)) return i;
@@ -176,7 +177,7 @@ export function scanUi(uiDir, ts) {
   function nodeFor(f, env, kind) {
     walkedFns.add(f);
     const urlish = Object.entries(env ?? {}).filter(([, v]) => typeof v === 'string' && v.includes('/') || v?.obj && propNode(v, 'method') || v?.obj && propNode(v, 'url'));
-    const key = f.getSourceFile().fileName + f.pos + '|' + urlish.map(([k, v]) => k + (typeof v === 'string' ? v : v.obj.pos + v.obj.getSourceFile().fileName)).join();
+    const key = f.getSourceFile().fileName + f.pos + '|' + urlish.map(([k, v]) => k + (typeof v === 'string' ? v : v.obj.pos + v.obj.getSourceFile().fileName)).join() + '|' + scopeKey(f, env);
     if (ids.has(key)) return ids.get(key);
     const id = 'u' + (ids.size + 1); ids.set(key, id);
     const nm = nameOf(f), n = nodes[id] = { n: nm, k: kind ?? (/^use[A-Z]/.test(nm) ? 'hook' : /^[A-Z]/.test(nm) ? 'component' : 'fn'), p: project, ty: path.basename(rel(f)), f: rel(f), l: line(f) };
@@ -207,12 +208,105 @@ export function scanUi(uiDir, ts) {
     ts.forEachChild(n, c => V(c, o, env));
   }
 
+  // ---- where a value comes from: follows variables, hook results, hook parameters, context and component props ----
+  // Returns { n: function | object literal | useMutation call, env }, plus run: true for its mutate function.
+  const SCOPE = Symbol('scope'); // env[SCOPE]: parameter declaration -> { n: argument, env } for custom hooks
+  const localFn = c => fnOf(decl(c.expression));
+  const returned = f => f?.body && ts.isBlock(f.body) ? f.body.statements.findLast(ts.isReturnStatement)?.expression : f?.body;
+  const scoped = (f, args, env) => { const m = new Map(env?.[SCOPE]); f.parameters.forEach((p, i) => args[i] ? m.set(p, { n: args[i], env }) : m.delete(p)); return { [SCOPE]: m }; };
+  const keep = env => env?.[SCOPE] ? { [SCOPE]: env[SCOPE] } : {};
+  let fuel = 0;
+  function origin(e, env) { fuel = 300; return val(e, env, 0); }
+  function val(e, env, d) {
+    e = strip(e); if (!e || d > 14 || --fuel < 0) return null;
+    if (isFn(e) || ts.isObjectLiteralExpression(e)) return { n: e, env };
+    if (ts.isConditionalExpression(e)) return val(e.whenTrue, env, d + 1) ?? val(e.whenFalse, env, d + 1);
+    if (ts.isBinaryExpression(e)) {
+      const k = e.operatorToken.kind;
+      if (k === K.AmpersandAmpersandToken) return val(e.right, env, d + 1);
+      return k === K.BarBarToken || k === K.QuestionQuestionToken ? val(e.left, env, d + 1) ?? val(e.right, env, d + 1) : null;
+    }
+    if (ts.isCallExpression(e)) {
+      const n = calleeName(e), a = e.arguments, f = localFn(e);
+      if (f) return val(returned(f), scoped(f, a, env), d + 1);
+      if (n === 'useMutation') return { n: e, env, mut: true };
+      if (n === 'useMemo') { const g = strip(a[0]); return isFn(g) ? val(returned(g), env, d + 1) : null; }
+      if (/^(useContext|use)$/.test(n) && a[0]) return val(provided(decl(a[0])), {}, d + 1);
+      if (/^(query|mutation|infiniteQuery)Options$/.test(n)) return val(a[0], env, d + 1);
+      const g = a.map(strip).find(isFn); return g ? { n: g, env } : null; // useCallback(fn), debounce(fn)
+    }
+    if (ts.isIdentifier(e)) return valDecl(decl(e), env, d + 1);
+    if (ts.isPropertyAccessExpression(e)) { const b = val(e.expression, env, d + 1); return (b && member(b, e.name.text, d + 1)) ?? valDecl(decl(e), env, d + 1); }
+    return null;
+  }
+  function valDecl(q, env, d) {
+    if (!q || q.getSourceFile().isDeclarationFile) return null;
+    if (isFn(q)) return { n: q, env };
+    if (ts.isParameter(q)) { const s = env?.[SCOPE]?.get(q); return s ? val(s.n, s.env, d + 1) : propsOf(q); }
+    if (ts.isBindingElement(q)) {
+      if (!ts.isObjectBindingPattern(q.parent)) return null;
+      const b = valDecl(q.parent.parent, env, d + 1);
+      return b && (q.dotDotDotToken ? b : member(b, (q.propertyName ?? q.name).getText(), d + 1));
+    }
+    return q.initializer ? val(q.initializer, env, d + 1) : null;
+  }
+  function member(b, k, d) {
+    if (b.mut) return !b.run && /^mutate(Async)?$/.test(k) ? { ...b, run: true } : null;
+    if (b.jsx) { // on... props are flows of their own where they are written
+      if (!/^on[A-Z]/.test(k)) for (const at of b.jsx) for (const p of [...at.properties].reverse()) {
+        const v = ts.isJsxSpreadAttribute(p) ? val(p.expression, {}, d + 1) : p.name.getText() === k && p.initializer && ts.isJsxExpression(p.initializer) ? val(p.initializer.expression, {}, d + 1) : null;
+        const r = v && ts.isJsxSpreadAttribute(p) ? member(v, k, d + 1) : v; if (r) return r;
+      }
+      return null;
+    }
+    if (!ts.isObjectLiteralExpression(b.n)) return null;
+    for (const p of [...b.n.properties].reverse()) {
+      if (ts.isSpreadAssignment(p)) { const s = val(p.expression, b.env, d + 1), r = s && member(s, k, d + 1); if (r) return r; continue; }
+      if (p.name?.getText().replace(/['"]/g, '') !== k) continue;
+      return isFn(p) ? { n: p, env: b.env } : ts.isShorthandPropertyAssignment(p) ? valDecl(shorthand(p), b.env, d + 1) : val(p.initializer, b.env, d + 1);
+    }
+    return null;
+  }
+  const shorthand = p => decl(p.name);
+  let jsxUse = null, ctxValue = null;
+  function indexJsx() {
+    jsxUse = new Map(); ctxValue = new Map();
+    for (const sf of program.getSourceFiles()) if (!sf.isDeclarationFile) (function w(n) {
+      if (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) {
+        const tag = n.tagName, isProv = ts.isPropertyAccessExpression(tag) && tag.name.text === 'Provider';
+        const v = n.attributes.properties.find(p => ts.isJsxAttribute(p) && p.name.getText() === 'value')?.initializer;
+        const d = isProv || v || /^[A-Z]/.test(tag.getText()) ? decl(isProv ? tag.expression : tag) : null;
+        if (d && v && ts.isJsxExpression(v) && !ctxValue.has(d)) ctxValue.set(d, v.expression);
+        const f = isProv ? null : fnOf(d); if (f) jsxUse.has(f) ? jsxUse.get(f).push(n.attributes) : jsxUse.set(f, [n.attributes]);
+      }
+      ts.forEachChild(n, w);
+    })(sf);
+  }
+  function provided(ctx) { if (!jsxUse) indexJsx(); return ctxValue.get(ctx); }
+  function propsOf(q) { if (!jsxUse) indexJsx(); const u = q.parent.parameters?.[0] === q && jsxUse.get(q.parent); return u ? { jsx: u } : null; }
+  // The part of a scope that can change what function f does: options of a surrounding custom hook that carry functions
+  function scopeKey(f, env) {
+    const s = []; for (const [p, a] of env?.[SCOPE] ?? []) {
+      const g = p.parent; if (g.getSourceFile() !== f.getSourceFile() || g.pos > f.pos || g.end < f.end) continue;
+      const v = origin(a.n, a.env);
+      if (v?.n && (!ts.isObjectLiteralExpression(v.n) || v.n.properties.some(q => ts.isSpreadAssignment(q) || isFn(q) || member(v, q.name.getText().replace(/['"]/g, ''), 0)))) s.push(p.pos + '=' + v.n.getSourceFile().fileName + v.n.pos);
+    }
+    return s.join();
+  }
+
   const optFn = (o, k) => { const p = propNode(o, k); if (!p) return null; if (isFn(p)) return p; const i = ts.isShorthandPropertyAssignment(p) ? null : strip(p.initializer); return isFn(i) ? i : i && fnOf(decl(i)); };
-  // useMutation({...}) or useMutation(fn, {...})
-  function queryParts(c) {
-    const a = c.arguments.map(q => ev(q, null)); const o = a.find(q => q?.obj);
-    const direct = c.arguments.map(strip).map(q => isFn(q) ? q : ts.isIdentifier(q) ? fnOf(decl(q)) : null).find(Boolean);
-    return { main: optFn(o, 'mutationFn') ?? optFn(o, 'queryFn') ?? direct, after: ['onSuccess', 'onSettled'].map(k => optFn(o, k)).filter(Boolean), err: optFn(o, 'onError') };
+  // useMutation({...}) or useMutation(fn, {...}). Each part is { n: function, env }.
+  function queryParts(c, env) { return parts(c.arguments.map(a => origin(a, env)).filter(Boolean)); }
+  function parts(vs) {
+    const o = vs.filter(v => v.n && ts.isObjectLiteralExpression(v.n));
+    const get = k => { for (const v of o) { fuel = 300; const r = member(v, k, 0); if (r?.n && isFn(r.n)) return r; } return null; };
+    return { main: get('mutationFn') ?? get('queryFn') ?? vs.find(v => v.n && isFn(v.n)) ?? null, after: ['onSuccess', 'onSettled'].map(get).filter(Boolean), err: get('onError') };
+  }
+  // useQueries({ queries: [...] }) and useQueries({ queries: ids.map(id => ({...})) })
+  function queriesParts(c, env) {
+    const p = propNode(ev(c.arguments[0], null), 'queries'), q = p && ts.isPropertyAssignment(p) ? strip(p.initializer) : null;
+    const items = !q ? [] : ts.isArrayLiteralExpression(q) ? [...q.elements] : ts.isCallExpression(q) && calleeName(q) === 'map' ? [returned(strip(q.arguments[0]))] : [];
+    return items.map(i => origin(i, env)).filter(Boolean).map(v => parts([v]));
   }
   // RTK Query: useGetOrderQuery -> endpoints.getOrder
   let rtk = null;
@@ -240,9 +334,9 @@ export function scanUi(uiDir, ts) {
     return { c: i, name: calleeName(i), idx: ts.isBindingElement(d) && ts.isArrayBindingPattern(d.parent) ? d.parent.elements.indexOf(d) : -1, isMut, bound: ts.isBindingElement(d) ? (d.propertyName ?? d.name).getText() : '' };
   }
   function runParts(p, o, args, env, at) {
-    const inner = []; if (p.main) inner.push({ c: nodeFor(p.main, bind(p.main, args, env)), l: line(at) });
-    p.after.forEach(f => inner.push({ c: nodeFor(f, {}), l: line(f), via: 'onSuccess' }));
-    p.err ? o.push({ try: inner, l: line(at), ca: [{ n: 'Exception', l: line(p.err), b: [{ c: nodeFor(p.err, {}), l: line(p.err), via: 'onError' }] }] }) : o.push(...inner);
+    const inner = []; if (p.main) inner.push({ c: nodeFor(p.main.n, { ...bind(p.main.n, args, env), ...keep(p.main.env) }), l: line(at) });
+    p.after.forEach(f => inner.push({ c: nodeFor(f.n, keep(f.env)), l: line(f.n), via: 'onSuccess' }));
+    p.err ? o.push({ try: inner, l: line(at), ca: [{ n: 'Exception', l: line(p.err.n), b: [{ c: nodeFor(p.err.n, keep(p.err.env)), l: line(p.err.n), via: 'onError' }] }] }) : o.push(...inner);
   }
 
   function call(c, o, env) {
@@ -256,6 +350,7 @@ export function scanUi(uiDir, ts) {
     const h = http(c, env); const lam = [];
     for (const a of c.arguments) { const s = strip(a); if (isFn(s)) { if (!/^(setTimeout|addEventListener|useEffect)$/.test(n) || n === 'setTimeout') lam.push(...body(s, {}).filter(i => i.ret === undefined)); } else V(a, o, env); }
     if (h) { o.push({ h, l: line(c) }); return; }
+    if (/^(fetch|prefetch|ensure)(Infinite)?Query(Data)?$/.test(n) && ts.isPropertyAccessExpression(e) && !fnOf(decl(e))) { const p = queryParts(c, env); if (p.main) return runParts(p, o, [], env, c); }
     const hv = hookVar(e);
     if (hv) {
       if (hv.name === 'useState' && hv.idx === 1) {
@@ -267,21 +362,23 @@ export function scanUi(uiDir, ts) {
         }
         return;
       }
-      if (/^useMutation$/.test(hv.name) && (hv.isMut || /^mutate/.test(hv.bound))) return runParts(queryParts(hv.c), o, c.arguments, env, c);
+      if (/^useMutation$/.test(hv.name) && (hv.isMut || /^mutate/.test(hv.bound))) return runParts(queryParts(hv.c, env), o, c.arguments, env, c);
       const r = hv.idx === 0 || hv.isMut ? rtkEndpoint(hv.name) : null; if (r) { o.push({ h: r, l: line(c) }); return; }
+      const m = origin(e, env); if (m?.run) return runParts(queryParts(m.n, m.env), o, c.arguments, env, c);
       // function returned from a custom hook, e.g. const { save } = useOrders()
       if (hv.bound && /^use[A-Z]/.test(hv.name)) {
         const hf = fnOf(decl(hv.c.expression)); const r2 = hf?.body && ts.isBlock(hf.body) ? hf.body.statements.find(ts.isReturnStatement)?.expression : hf?.body;
         const ob = strip(r2); const p = ob && ts.isObjectLiteralExpression(ob) ? ob.properties.find(q => q.name?.getText() === hv.bound) : null;
         const d = p && (isFn(p) ? p : ts.isShorthandPropertyAssignment(p) ? ck.getShorthandAssignmentValueSymbol(p)?.valueDeclaration : isFn(strip(p.initializer)) ? strip(p.initializer) : decl(p.initializer));
         const f = fnOf(d); if (f) { o.push({ c: nodeFor(f, bind(f, c.arguments, env)), l: line(c), via: hv.name }); return; }
-        const pe = p && ts.isPropertyAssignment(p) ? strip(p.initializer) : null, hv2 = pe && hookVar(pe);
-        if (hv2?.name === 'useMutation') return runParts(queryParts(hv2.c), o, c.arguments, env, c);
       }
     }
     const f = fnOf(decl(e));
     if (f && !/^use[A-Z]/.test(n)) { o.push({ c: nodeFor(f, bind(f, c.arguments, env)), l: line(c), ...(lam.length && { lam }) }); return; }
     if (f && env === HOOK) return;
+    const v = !f && (ts.isIdentifier(e) || ts.isPropertyAccessExpression(e)) ? origin(e, env) : null;
+    if (v?.run) return runParts(queryParts(v.n, v.env), o, c.arguments, env, c);
+    if (v && !v.mut && v.n && isFn(v.n)) { o.push({ c: nodeFor(v.n, { ...bind(v.n, c.arguments, env), ...keep(v.env) }), l: line(c), ...(lam.length && { lam }) }); return; }
     if (/^(then|finally|forEach|map|all|dispatch|setTimeout|startTransition|unwrap)$/.test(n) || lam.length) o.push(...lam);
   }
   // whatever a handler prop, or an argument that is itself a handler, ends up running
@@ -296,24 +393,26 @@ export function scanUi(uiDir, ts) {
     if (!ts.isIdentifier(e) && !ts.isPropertyAccessExpression(e)) return;
     const f = fnOf(decl(e)); if (f) { o.push({ c: nodeFor(f, {}), l: line(at) }); return; }
     const hv = hookVar(e);
-    if (hv?.name === 'useMutation') runParts(queryParts(hv.c), o, [], {}, at);
-    else if (/^use(ActionState|FormState)$/.test(hv?.name ?? '') && hv.idx === 1) handler(hv.c.arguments[0], o, at);
+    if (/^use(ActionState|FormState)$/.test(hv?.name ?? '') && hv.idx === 1) return handler(hv.c.arguments[0], o, at);
+    const v = origin(e, {}); if (v?.mut) return v.run && runParts(queryParts(v.n, v.env), o, [], {}, at);
+    if (v?.n && isFn(v.n)) o.push({ c: nodeFor(v.n, keep(v.env)), l: line(at) });
   }
   const HOOK = Object.freeze({});
   function owner(n) { let f = null; for (let p = n.parent; p; p = p.parent) if (isFn(p)) { f = p; if (/^([A-Z]|use[A-Z])/.test(nameOf(p))) return p; } return f ?? n.getSourceFile().statements[0]; }
 
   // work that runs when a component or hook mounts
-  function onLoad(f, depth = 0, seen = new Set()) {
-    const o = []; if (depth > 6 || seen.has(f)) return o; seen.add(f); walkedFns.add(f);
+  function onLoad(f, depth = 0, seen = new Set(), env = {}) {
+    const key = f.getSourceFile().fileName + f.pos + '|' + scopeKey(f, env);
+    const o = []; if (depth > 6 || seen.has(key)) return o; seen.add(key); walkedFns.add(f);
     if (!depth && isAsync(f)) return body(f, {}); // async component: its whole body runs on the server
     (function w(n) {
       if (n !== f && isFn(n)) return;
       if (ts.isCallExpression(n)) {
         const nm = calleeName(n);
-        if (/^use(Layout)?Effect$/.test(nm)) { const g = strip(n.arguments[0]); if (isFn(g)) o.push(...body(g, {}).filter(i => i.ret === undefined)); return; }
-        if (/^use(Suspense)?(Infinite)?Query$/.test(nm) && !fnOf(decl(n.expression))) { const p = queryParts(n); if (p.main) o.push({ c: nodeFor(p.main, {}), l: line(n), via: nm }); return; }
+        if (/^use(Layout)?Effect$/.test(nm)) { const g = strip(n.arguments[0]); if (isFn(g)) o.push(...body(g, keep(env)).filter(i => i.ret === undefined)); return; }
+        if (/^use(Suspense|Prefetch)?(Infinite)?Quer(y|ies)$/.test(nm) && !localFn(n)) { for (const p of /ies$/.test(nm) ? queriesParts(n, env) : [queryParts(n, env)]) if (p.main) o.push({ c: nodeFor(p.main.n, keep(p.main.env)), l: line(n), via: nm }); return; }
         const r = /^use[A-Z]\w*Query$/.test(nm) && !/^useLazy/.test(nm) ? rtkEndpoint(nm) : null; if (r) { o.push({ h: r, l: line(n) }); return; }
-        if (/^use[A-Z]/.test(nm)) { const g = fnOf(decl(n.expression)); if (g) { const b = onLoad(g, depth + 1, seen); if (b.length) { const id = nodeFor(g, {}, 'hook'); nodes[id].b = b; o.push({ c: id, l: line(n) }); } return; } }
+        if (/^use[A-Z]/.test(nm)) { const g = fnOf(decl(n.expression)); if (g) { const ge = scoped(g, n.arguments, env), b = onLoad(g, depth + 1, seen, ge); if (b.length) { const id = nodeFor(g, ge, 'hook'); nodes[id].b = b; o.push({ c: id, l: line(n) }); } return; } }
       }
       ts.forEachChild(n, w);
     })(f.body ?? f);
