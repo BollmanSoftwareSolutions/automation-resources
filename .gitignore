@@ -4,6 +4,8 @@ static-tools/*.zip
 # Flowmap: extractor build output and optional local TypeScript install
 static-tools/flowmap/extractor/bin/
 static-tools/flowmap/extractor/obj/
+static-tools/flowmap/sample/**/bin/
+static-tools/flowmap/sample/**/obj/
 node_modules/
 
 # Flowmap: generated maps (contain names, paths and SQL from the mapped code)
