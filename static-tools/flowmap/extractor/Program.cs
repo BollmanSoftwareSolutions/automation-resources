@@ -29,7 +29,7 @@ class Extractor
     readonly JsonObject nodes = new(), samples = new();
     readonly JsonArray endpoints = new(), entries = new();
     readonly SortedSet<string> warnings = new();
-    readonly Queue<Action> work = new();
+    readonly Queue<(Action Run, string What)> work = new();
 
     public Extractor(string root, string overrides)
     {
@@ -197,7 +197,8 @@ class Extractor
     static ExpressionSyntax Receiver(InvocationExpressionSyntax i) => i.Expression switch
     {
         MemberAccessExpressionSyntax m => m.Expression,
-        MemberBindingExpressionSyntax => i.Ancestors().OfType<ConditionalAccessExpressionSyntax>().FirstOrDefault()?.Expression,
+        // in a?.B()?.C() the nearest ?. above .B() has .B() on its left; the receiver belongs to the one that has it on its right
+        MemberBindingExpressionSyntax => i.Ancestors().OfType<ConditionalAccessExpressionSyntax>().FirstOrDefault(c => c.WhenNotNull.Span.Contains(i.Span))?.Expression,
         _ => null
     };
     static ExpressionSyntax Strip(ExpressionSyntax e)
@@ -275,8 +276,9 @@ class Extractor
                 }
             }
         foreach (var p in projs) foreach (var t in p.Comp.SyntaxTrees) Guard(() => FindEntries(t), Path.GetFileName(t.FilePath));
-        while (work.Count > 0) Guard(work.Dequeue(), "a method body");
+        while (work.Count > 0) { var (run, what) = work.Dequeue(); Guard(run, what); }
     }
+    static string BodyOf(string name, SyntaxNode at) => $"the body of {name} ({Path.GetFileName(at.SyntaxTree.FilePath)}:{Line(at)})";
     void Guard(Action a, string what) { try { a(); } catch (Exception e) { warnings.Add($"Skipped {what}: {e.GetType().Name} {e.Message}"); } }
     void Reg(ITypeSymbol i, ITypeSymbol c)
     {
@@ -439,7 +441,7 @@ class Extractor
         var rt = Unwrap(s.ReturnType);
         if (rt != null) node["r"] = Sample(rt);
         var m = Model(syn.SyntaxTree);
-        work.Enqueue(() =>
+        work.Enqueue((() =>
         {
             SyntaxNode body = syn switch
             {
@@ -448,14 +450,14 @@ class Extractor
                 _ => null
             };
             if (body != null) node["b"] = Body(body, m);
-        });
+        }, BodyOf(s.ContainingType?.Name + "." + s.Name, syn)));
         return id;
     }
     string LambdaNode(AnonymousFunctionExpressionSyntax l, SemanticModel m, string name)
     {
         var node = NewNode("l:" + l.SyntaxTree.FilePath + l.SpanStart, name, null, l, out var id);
         if (m.GetSymbolInfo(l).Symbol is IMethodSymbol s) Params(node, s.Parameters);
-        work.Enqueue(() => node["b"] = Body(l.Body, m));
+        work.Enqueue((() => node["b"] = Body(l.Body, m), BodyOf(name, l)));
         return id;
     }
     void Params(JsonObject node, IEnumerable<IParameterSymbol> ps)
@@ -800,7 +802,8 @@ class Extractor
                 Sql(o, inv, op, set, raw ?? "EF: " + Txt(inv, 220), op == "SELECT" ? x.Sample(m.GetTypeInfo(inv).Type) : null); return;
             }
 
-            if (rec != null) V(rec, o);
+            // for a?.B() the walk has already visited a, as the left side of the ?.
+            if (rec != null && inv.Expression is not MemberBindingExpressionSyntax) V(rec, o);
             var lams = new List<JsonObject>(); var hasLam = false;
             foreach (var a in args)
                 if (a.Expression is AnonymousFunctionExpressionSyntax l)
