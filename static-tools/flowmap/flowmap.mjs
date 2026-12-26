@@ -62,8 +62,12 @@ for (const [id, n] of Object.entries(nodes)) {
 // ---- link HTTP calls to endpoints ----
 const segs = u => u.replace(/^https?:\/\/[^/]*/, '').replace(/[?#].*$/, '').split('/').filter(Boolean).map(s => s.toLowerCase());
 const isP = s => s.includes('{');
-function score(url, route) { // 0 = no match
-  if (url.length !== route.length) return 0;
+// A variable URL part may stand for a literal route part. That is a guess, so it needs a real literal match beside it.
+// lead: the first URL part may be an unresolved base address. strict: no guesses anywhere else.
+const guess = (url, route) => url.some((u, i) => i && isP(u) && !isP(route[i]));
+function score(url, route, strict, lead) { // 0 = no match
+  if (url.length !== route.length || !url.some((u, i) => u === route[i] && !isP(u))) return 0;
+  if (strict && url.some((u, i) => isP(u) && !isP(route[i]) && !(lead && i === 0))) return 0;
   let s = 1;
   for (let i = 0; i < url.length; i++) {
     if (url[i] === route[i] && !isP(url[i])) s += 3;
@@ -73,19 +77,26 @@ function score(url, route) { // 0 = no match
   }
   return s;
 }
-const ext = {}, unmatched = new Map(); let matched = 0;
+const ext = {}, unmatched = new Map(), guessed = new Set(); let matched = 0;
 function link([m, u], from, line) {
   const pin = ov.routes?.[`${m} ${u}`]; if (pin) [m, u] = [pin.split(' ')[0], pin.split(' ').slice(1).join(' ')];
-  const us = segs(u); let best = null, bs = 0;
+  const us = segs(u); let best = null, bs = 0, ties = new Set();
   for (const e of endpoints) {
     if (e.m !== m) continue; const rs = segs(e.r);
     let s = score(us, rs) * 10;
     // a gateway or base address may add or remove leading segments
-    if (!s && us.length > rs.length && rs.length) s = score(us.slice(-rs.length), rs);
-    if (!s && rs.length > us.length && us.length && us.some(q => !isP(q))) s = score(us, rs.slice(-us.length));
-    if (s && !rs.every(isP) && s > bs) { bs = s; best = e; }
+    if (!s && us.length > rs.length && rs.length) s = score(us.slice(-rs.length), rs, true);
+    if (!s && rs.length > us.length && us.length && us.some(q => !isP(q))) s = score(us, rs.slice(-us.length), true, true);
+    if (!s || rs.every(isP) || s < bs) continue;
+    if (s > bs) { bs = s; best = e; ties = new Set(); }
+    ties.add(e.id);
   }
-  if (best) { matched++; return best.id; }
+  if (best) {
+    matched++; const rs = segs(best.r);
+    if (!pin && us.length === rs.length && guess(us, rs)) guessed.add(`Best guess: ${m} ${u} (${from.f}:${line}) linked to ${best.m} ${best.r}. Pin it in overrides.json if wrong.`);
+    else if (!pin && ties.size > 1) guessed.add(`Best guess: ${m} ${u} (${from.f}:${line}) fits ${ties.size} endpoints equally well; linked to the first, ${best.m} ${best.r}.`);
+    return best.id;
+  }
   const k = `${m} ${u}`; if (!unmatched.has(k)) unmatched.set(k, `${from.f}:${line}`);
   let host = /^https?:\/\/([^/]+)/.exec(u)?.[1] ?? 'Unmatched HTTP';
   if (!ext[k]) { ext[k] = 'x' + (Object.keys(ext).length + 1); nodes[ext[k]] = { n: k, k: 'http', p: host }; }
@@ -118,6 +129,7 @@ const used = new Set(); for (const n of Object.values(nodes)) { (n.a ?? []).forE
 for (const k of Object.keys(samples)) if (!used.has(k)) delete samples[k];
 
 if (!flows.length) warnings.push('No flows found. Check that the folders are right.');
+warnings.push(...guessed);
 for (const [u, at] of unmatched) warnings.push(`No endpoint matched ${u} (${at}).`);
 const data = { v: 1, title: arg.title ?? 'Flowmap', at: new Date().toISOString(), flows, nodes, samples: { ...samples, ...(ov.samples ?? {}) }, warnings };
 const json = JSON.stringify(data);

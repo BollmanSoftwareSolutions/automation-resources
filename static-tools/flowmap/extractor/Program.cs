@@ -331,12 +331,13 @@ class Extractor
             var mm = Regex.Match(InvName(inv), "^Map(Get|Post|Put|Patch|Delete)$");
             if (!mm.Success || inv.ArgumentList.Arguments.Count < 2) continue;
             var verb = mm.Groups[1].Value.ToUpper();
-            var route = GroupPrefix(Receiver(inv), m) + "/" + (Str(inv.ArgumentList.Arguments[0].Expression, m) ?? "");
+            var tail = inv.ArgumentList.Arguments[0].Expression;
+            var routes = GroupPrefixes(Receiver(inv), m).Select(g => g + "/" + (Str(tail, m) ?? "{" + Txt(tail, 40) + "}")).ToList();
             var h = inv.ArgumentList.Arguments[1].Expression;
             string id = null;
-            if (h is AnonymousFunctionExpressionSyntax lam) id = LambdaNode(lam, m, verb + " " + Norm(route));
+            if (h is AnonymousFunctionExpressionSyntax lam) id = LambdaNode(lam, m, verb + " " + Norm(routes[0]));
             else if ((m.GetSymbolInfo(h).Symbol ?? m.GetSymbolInfo(h).CandidateSymbols.FirstOrDefault()) is IMethodSymbol ms && ms.DeclaringSyntaxReferences.Length > 0) id = NodeFor(ms);
-            if (id != null) AddEndpoint(id, verb, route);
+            if (id != null) foreach (var route in routes) AddEndpoint(id, verb, route);
         }
     }
     // ---- ASP.NET Web API 2 and MVC 5 ----
@@ -394,14 +395,68 @@ class Extractor
             }
         foreach (var v in verbs.Distinct()) foreach (var r in routes.Distinct()) AddEndpoint(NodeFor(sym), v, r);
     }
-    string GroupPrefix(ExpressionSyntax e, SemanticModel m, int depth = 0)
+    // Every prefix a route builder can carry. A builder that is a parameter gets the prefixes its callers pass in.
+    List<string> GroupPrefixes(ExpressionSyntax e, SemanticModel m, int depth = 0)
     {
         e = e == null ? null : Strip(e);
-        if (depth > 8 || e == null) return "";
+        if (depth > 30 || e == null) return new() { "" };
         if (e is InvocationExpressionSyntax i)
-            return InvName(i) == "MapGroup" ? GroupPrefix(Receiver(i), m, depth + 1) + "/" + Str(i.ArgumentList.Arguments[0].Expression, m) : GroupPrefix(Receiver(i), m, depth + 1);
-        if (m.GetSymbolInfo(e).Symbol is ILocalSymbol l && l.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is VariableDeclaratorSyntax { Initializer.Value: var v }) return GroupPrefix(v, m, depth + 1);
-        return "";
+        {
+            var outer = GroupPrefixes(Receiver(i), m, depth + 1);
+            if (InvName(i) != "MapGroup" || i.ArgumentList.Arguments.Count == 0) return outer;
+            var arg = i.ArgumentList.Arguments[0].Expression; var own = Str(arg, m) ?? "{" + Txt(arg, 40) + "}";
+            return outer.Select(p => p + "/" + own).ToList();
+        }
+        var sym = m.GetSymbolInfo(e).Symbol;
+        if (sym is ILocalSymbol l && l.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is VariableDeclaratorSyntax { Initializer.Value: var v }) return GroupPrefixes(v, m, depth + 1);
+        if (sym is IParameterSymbol { ContainingSymbol: IMethodSymbol owner } ps)
+        {
+            var found = CallerPrefixes(owner, ps, depth + 1).Distinct().ToList();
+            if (found.Count > 0) return found;
+        }
+        return new() { "" };
+    }
+    Dictionary<string, List<InvocationExpressionSyntax>> calls;          // method name -> calls to it
+    readonly HashSet<string> tracing = new();                            // methods being traced, to stop at recursion
+    (ISymbol Var, INamedTypeSymbol Type) self;                           // variable known to hold this concrete type
+    List<string> CallerPrefixes(IMethodSymbol owner, IParameterSymbol ps, int depth)
+    {
+        var r = new List<string>();
+        if (!tracing.Add(Key(owner))) return r;
+        var saved = self;
+        try
+        {
+            calls ??= projs.SelectMany(p => p.Comp.SyntaxTrees).SelectMany(t => t.GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>()).GroupBy(InvName).ToDictionary(g => g.Key, g => g.ToList());
+            if (!calls.TryGetValue(owner.Name, out var sites)) return r;
+            // the call may go through the interface or base method that this one implements
+            var cls = owner.ContainingType; var keys = new HashSet<string> { Key(owner) };
+            for (var o = owner.OverriddenMethod; o != null; o = o.OverriddenMethod) keys.Add(Key(o));
+            foreach (var im in cls.AllInterfaces.SelectMany(q => q.GetMembers().OfType<IMethodSymbol>()))
+                if (SymbolEqualityComparer.Default.Equals(cls.FindImplementationForInterfaceMember(im), owner)) keys.Add(Key(im));
+            foreach (var c in sites)
+            {
+                var cm = Model(c.SyntaxTree);
+                if (cm.GetSymbolInfo(c).Symbol is not IMethodSymbol called || !keys.Contains(Key(called.ReducedFrom ?? called))) continue;
+                var at = ps.Ordinal - (called.ReducedFrom != null ? 1 : 0);
+                var arg = at < 0 ? Receiver(c) : c.ArgumentList.Arguments.FirstOrDefault(a => a.NameColon?.Name.Identifier.Text == ps.Name)?.Expression
+                    ?? (c.ArgumentList.Arguments.ElementAtOrDefault(at) is { NameColon: null } pos ? pos.Expression : null);
+                if (arg == null) continue;
+                self = Receiver(c) is ExpressionSyntax rc && !owner.IsStatic ? (cm.GetSymbolInfo(rc).Symbol, cls) : default;
+                r.AddRange(GroupPrefixes(arg, cm, depth));
+            }
+            return r;
+        }
+        finally { self = saved; tracing.Remove(Key(owner)); }
+    }
+    // module.Name, where module is typed as an interface or base class: read it from the concrete class being traced
+    ISymbol OnSelf(ExpressionSyntax e, ISymbol s, SemanticModel m)
+    {
+        if (self.Var == null || s is not IPropertySymbol p || e is not MemberAccessExpressionSyntax ma || !SymbolEqualityComparer.Default.Equals(m.GetSymbolInfo(ma.Expression).Symbol, self.Var)) return s;
+        // compared by name: each project has its own copy of a shared interface's symbols
+        if (p.ContainingType.TypeKind == TypeKind.Interface)
+            return self.Type.AllInterfaces.SelectMany(q => q.GetMembers(p.Name)).Where(q => Key(q) == Key(p)).Select(q => self.Type.FindImplementationForInterfaceMember(q)).FirstOrDefault(q => q != null) ?? s;
+        for (var t = self.Type; t != null; t = t.BaseType) if (t.GetMembers(p.Name).OfType<IPropertySymbol>().FirstOrDefault() is IPropertySymbol q) return q;
+        return s;
     }
     static string Norm(string r) => "/" + string.Join("/", Regex.Replace(r, @"\{\*{0,2}(\w+)[^}]*\}", "{$1}").Split('/', StringSplitOptions.RemoveEmptyEntries));
     void AddEndpoint(string id, string verb, string route)
@@ -577,7 +632,7 @@ class Extractor
                     return Str(md.ExpressionBody?.Expression ?? (md.Body?.Statements.LastOrDefault() as ReturnStatementSyntax)?.Expression, m, depth + 1);
                 return null;
             case IdentifierNameSyntax or MemberAccessExpressionSyntax:
-                var d = m.GetSymbolInfo(e).Symbol?.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax();
+                var d = OnSelf(e, m.GetSymbolInfo(e).Symbol, m)?.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax();
                 if (d is VariableDeclaratorSyntax { Initializer.Value: var v }) return Str(v, m, depth + 1);
                 if (d is PropertyDeclarationSyntax pd) return Str(pd.ExpressionBody?.Expression ?? pd.Initializer?.Value, m, depth + 1);
                 return null;
