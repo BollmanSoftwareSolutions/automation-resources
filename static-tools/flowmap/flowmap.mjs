@@ -19,7 +19,7 @@ for (const d of [...list.api, ...list.ui]) if (!fs.existsSync(d)) { console.erro
 const out = path.resolve(arg.out ?? 'flowmap.html');
 const ov = arg.overrides ? JSON.parse(fs.readFileSync(arg.overrides, 'utf8')) : {};
 const nodes = {}, samples = {}, endpoints = [], entries = [], warnings = [];
-const cover = { missed: [], unresolved: [], uncalled: [] };
+const cover = { missed: [], idle: [], unresolved: [], uncalled: [] };
 const tag = (i, pre) => pre ? JSON.parse(JSON.stringify(i), (k, v) => k === 'c' || k === 'id' ? typeof v === 'string' ? pre + v : v : v) : i;
 
 // ---- .NET ----
@@ -152,6 +152,7 @@ if (coverage) {
   report.push('', `Coverage: UI flows reach ${coverage.total - coverage.unreached.length} of ${coverage.total} endpoints`);
   part('API calls in the UI code that no flow reaches (likely gaps in the map)', cover.missed);
   part('API functions that look used, but the call could not be followed', cover.unresolved);
+  part('API calls in mutations that nothing seems to start (probably unused)', cover.idle);
   part('API functions with no caller found (probably unused)', cover.uncalled);
   part('Endpoints no UI flow reaches', coverage.unreached.map(i => flows[i].title));
 }

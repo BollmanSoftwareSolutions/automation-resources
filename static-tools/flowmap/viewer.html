@@ -269,6 +269,7 @@ function side(){
       lst('Calls that could not be followed','These API functions look used, but the type of the object they are called on is unknown.',C.unresolved)+
       (C.missed.length||C.unresolved.length?'':'<p class="sub">Every API call found in the UI code is part of a flow.</p>')+
       sec('Endpoints no UI flow reaches','Other apps, server-rendered pages or jobs may use them. Select one to open its flow.',C.unreached.map(i=>`<button class="row" data-flow="${i}">${esc(D.flows[i].title)}</button>`))+
+      lst('Mutations nothing seems to start','Probably unused.',C.idle??[])+
       lst('API functions with no caller','Probably unused.',C.uncalled)}
   else B.innerHTML=`<p class="sub">Mapped ${esc(new Date(D.at).toLocaleString())} from source code. Values are generated from your types, not real data.</p>`+(D.warnings.length?`<ul>${D.warnings.map(w=>`<li>${esc(w)}</li>`).join('')}</ul>`:'<p>No gaps were found.</p>');
 }
