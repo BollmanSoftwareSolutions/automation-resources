@@ -76,6 +76,8 @@ class Extractor
         else warnings.Add("ASP.NET Core runtime not found; web types are matched by name only.");
         var fwRefs = baseRefs.Where(IsManaged).Select(f => (MetadataReference)MetadataReference.CreateFromFile(f)).ToList();
         foreach (var p in projs) Compile(p, fwRefs, new());
+        var outside = projs.SelectMany(p => p.Refs).Distinct(StringComparer.OrdinalIgnoreCase).Where(r => Path.GetRelativePath(root, r) is var q && (q.StartsWith("..") || Path.IsPathRooted(q))).Select(Path.GetFileNameWithoutExtension).OrderBy(q => q).ToList();
+        if (outside.Count > 0) warnings.Add($"{outside.Count} referenced project{(outside.Count > 1 ? "s are" : " is")} outside the scanned folder, so flows stop there: {string.Join(", ", outside)}. Point --api at a folder that contains them.");
     }
 
     static bool IsManaged(string f)
