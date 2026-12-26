@@ -24,8 +24,8 @@ What is in this folder:
 | `viewer.html` | Empty page template the results are placed into. |
 | `sample/` | Source code of the made-up shop system, for a test run. |
 
-Status: tested on three small made-up codebases on Linux, including a mix of .NET Framework 4.8 and .NET 8. Not yet tested on Windows or a real production
-repository, so the first run may show gaps. See "Fix gaps".
+Status: tested on small made-up codebases on Linux, and on Windows with a real .NET 10 and React app. Larger production repositories
+may still show gaps. See "Fix gaps".
 
 ## Quick start
 
@@ -64,6 +64,14 @@ It writes two files:
 
 - `flowmap.html`: open in any browser. It contains function names, file paths, SQL text and conditions from your code, so share it as you would the code.
 - `flowmap.report.txt`: a short list of anything it couldn't link.
+
+Point `--api` at the folder that contains every project, not only the web project. The report warns when a referenced project is outside it.
+
+## NSwag and Next.js
+
+- NSwag TypeScript clients (Fetch and Axios templates) are followed, including calls made through their generated interfaces.
+- Next.js: async server components, server actions, `generateMetadata`, `getServerSideProps` and similar are followed.
+- Next.js route handlers (`app/**/route.ts`, `pages/api`) get their own flows, but UI calls to them are not linked.
 
 ## Fix gaps
 

@@ -45,7 +45,8 @@ export function scanUi(uiDir, ts) {
   const txt = (n, m = 110) => { const s = n.getText().replace(/\s+/g, ' '); return s.length > m ? s.slice(0, m - 1) + '…' : s; };
   const line = n => n.getSourceFile().getLineAndCharacterOfPosition(n.getStart()).line + 1;
   const rel = n => path.relative(uiDir, n.getSourceFile().fileName).replace(/\\/g, '/');
-  const strip = e => { while (e && (ts.isParenthesizedExpression(e) || ts.isAwaitExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e) || (ts.isSatisfiesExpression && ts.isSatisfiesExpression(e)))) e = e.expression; return e; };
+  const strip = e => { while (e && (ts.isParenthesizedExpression(e) || ts.isAwaitExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e) || (ts.isSatisfiesExpression && ts.isSatisfiesExpression(e)) || e.kind === K.TypeAssertionExpression)) e = e.expression; return e; };
+  const isAsync = f => !!f.modifiers?.some(m => m.kind === K.AsyncKeyword);
   const calleeName = c => { const e = strip(c.expression); return ts.isPropertyAccessExpression(e) ? e.name.text : ts.isIdentifier(e) ? e.text : ''; };
 
   function decl(e) {
@@ -56,7 +57,22 @@ export function scanUi(uiDir, ts) {
     const d = s?.declarations?.find(q => isFn(q) || ts.isVariableDeclaration(q) || ts.isPropertyAssignment(q) || ts.isPropertyDeclaration(q) || ts.isBindingElement(q) || ts.isParameter(q) || ts.isExportAssignment(q) || ts.isShorthandPropertyAssignment(q));
     if (d && ts.isShorthandPropertyAssignment(d)) { const v = ck.getShorthandAssignmentValueSymbol(d); return v?.valueDeclaration ?? v?.declarations?.[0] ?? null; }
     if (d && ts.isExportAssignment(d)) return ts.isIdentifier(d.expression) ? decl(d.expression) : d;
+    if (!d) { // a method called through an interface, e.g. IOrdersClient: use the class that implements it
+      const sig = s?.declarations?.find(q => ts.isMethodSignature(q) && ts.isInterfaceDeclaration(q.parent));
+      if (sig) return implOf(sig.parent.name.text)?.members.find(q => ts.isMethodDeclaration(q) && q.body && q.name.getText() === sig.name.getText()) ?? null;
+    }
     return d ?? null;
+  }
+  let impls = null;
+  function implOf(name) {
+    if (!impls) {
+      impls = new Map();
+      for (const sf of program.getSourceFiles()) if (!sf.isDeclarationFile) (function w(n) {
+        if (ts.isClassDeclaration(n)) for (const h of n.heritageClauses ?? []) if (h.token === K.ImplementsKeyword) for (const t of h.types) { const k = t.expression.getText().split('.').pop(); if (!impls.has(k)) impls.set(k, n); }
+        ts.forEachChild(n, w);
+      })(sf);
+    }
+    return impls.get(name);
   }
   // declaration -> the function it stands for (unwraps useCallback, memo, createAsyncThunk ...)
   function fnOf(d) {
@@ -118,18 +134,32 @@ export function scanUi(uiDir, ts) {
   }
 
   const join = (b, u) => /^https?:/.test(u) || !b ? u : b.replace(/\/$/, '') + '/' + u.replace(/^\//, '');
-  function http(c, env) {
+  // "{this.baseUrl}/api/x" -> "/api/x": the base address is only known at run time
+  const noBase = u => typeof u === 'string' ? u.replace(/^\{[^}]*(base_?ur[li]|api_?ur[li]|host|origin)[^}]*\}(?=\/)/i, '') : u;
+  function http(c, env) { const h = httpCall(c, env); if (h) h[1] = noBase(h[1]); return h; }
+  // options passed through a wrapper: (transformed) => fetch(url, transformed). Use the options object built in the same method.
+  function builtOptions(c) {
+    let f = c.parent; while (f && !ts.isMethodDeclaration(f) && !ts.isFunctionDeclaration(f)) f = f.parent;
+    for (const s of f?.body?.statements ?? []) if (ts.isVariableStatement(s)) for (const d of s.declarationList.declarations) { const o = d.initializer && ev(d.initializer, null); if (o?.obj && propNode(o, 'method')) return o; }
+    return null;
+  }
+  function httpCall(c, env) {
     const e = strip(c.expression), n = calleeName(c), a = c.arguments;
     const looks = u => typeof u === 'string' && (u.includes('/') || u === '');
     if (ts.isIdentifier(e) && n === 'fetch' && !fnOf(decl(e))) {
       const u = ev(a[0], env), o = a[1] ? ev(a[1], env) : null, m = prop(o, 'method');
       return [(typeof m === 'string' ? m : 'GET').toUpperCase(), looks(u) ? u : `{${txt(a[0], 50)}}`];
     }
+    if (ts.isPropertyAccessExpression(e) && n === 'fetch' && a.length && !fnOf(decl(e))) { // this.http.fetch(url_, options_) in NSwag clients, window.fetch
+      const u = ev(a[0], env); if (!looks(u) || u === '') return null;
+      const o = (a[1] ? ev(a[1], env) : null) ?? (a[1] ? builtOptions(c) : null), m = prop(o, 'method');
+      return [(typeof m === 'string' ? m : 'GET').toUpperCase(), u];
+    }
     if (ts.isPropertyAccessExpression(e) && /^(get|post|put|patch|delete|del|request)$/i.test(n) && a.length) {
       if (fnOf(decl(e))) return null;
       const d = decl(e.expression), i = strip(d?.initializer);
       const base = i && ts.isCallExpression(i) && /create|extend/.test(calleeName(i)) ? prop(ev(i.arguments[0], null), 'baseURL') ?? prop(ev(i.arguments[0], null), 'prefixUrl') : null;
-      if (n === 'request') { const o = ev(a[0], env), u = prop(o, 'url'); return u ? [(prop(o, 'method') || 'GET').toUpperCase(), join(base, u), true] : null; }
+      if (n === 'request') { const o = ev(a[0], env) ?? builtOptions(c), u = prop(o, 'url'); return u ? [(prop(o, 'method') || 'GET').toUpperCase(), join(base, u), true] : null; }
       const u = ev(a[0], env);
       if (!(looks(u) || base != null && typeof u === 'string') || (!base && !/axios|api|http|client|ky|instance/i.test(e.expression.getText()) && !/^(\/|https?:)/.test(u))) return null;
       return [n === 'del' ? 'DELETE' : n.toUpperCase(), join(base, u), true];
@@ -214,6 +244,10 @@ export function scanUi(uiDir, ts) {
 
   function call(c, o, env) {
     const e = strip(c.expression), n = calleeName(c);
+    if (n === 'catch' && ts.isPropertyAccessExpression(e) && c.arguments.length) { // promise.catch(handler): runs only on failure
+      const t = [], b = []; V(e.expression, t, env); handler(c.arguments[0], b, c);
+      if (t.length) o.push({ try: t, l: line(c), ca: [{ n: 'Exception', l: line(c.arguments[0]), b }] }); return;
+    }
     if (ts.isPropertyAccessExpression(e)) V(e.expression, o, env);
     const h = http(c, env); const lam = [];
     for (const a of c.arguments) { const s = strip(a); if (isFn(s)) { if (!/^(setTimeout|addEventListener|useEffect)$/.test(n) || n === 'setTimeout') lam.push(...body(s, {}).filter(i => i.ret === undefined)); } else V(a, o, env); }
@@ -246,12 +280,28 @@ export function scanUi(uiDir, ts) {
     if (f && env === HOOK) return;
     if (/^(then|finally|forEach|map|all|dispatch|setTimeout|startTransition|unwrap)$/.test(n) || lam.length) o.push(...lam);
   }
+  // whatever a handler prop, or an argument that is itself a handler, ends up running
+  function handler(e, o, at) {
+    e = strip(e); if (!e) return;
+    if (isFn(e)) { o.push(...body(e, {}).filter(i => i.ret === undefined)); return; }
+    if (ts.isCallExpression(e)) { // form.handleSubmit(save), save.bind(null, id)
+      const q = strip(e.expression);
+      if (calleeName(e) === 'bind' && ts.isPropertyAccessExpression(q)) handler(q.expression, o, at); else e.arguments.forEach(a => handler(a, o, at));
+      return;
+    }
+    if (!ts.isIdentifier(e) && !ts.isPropertyAccessExpression(e)) return;
+    const f = fnOf(decl(e)); if (f) { o.push({ c: nodeFor(f, {}), l: line(at) }); return; }
+    const hv = hookVar(e);
+    if (hv?.name === 'useMutation') runParts(queryParts(hv.c), o, [], {}, at);
+    else if (/^use(ActionState|FormState)$/.test(hv?.name ?? '') && hv.idx === 1) handler(hv.c.arguments[0], o, at);
+  }
   const HOOK = Object.freeze({});
   function owner(n) { let f = null; for (let p = n.parent; p; p = p.parent) if (isFn(p)) { f = p; if (/^([A-Z]|use[A-Z])/.test(nameOf(p))) return p; } return f ?? n.getSourceFile().statements[0]; }
 
   // work that runs when a component or hook mounts
   function onLoad(f, depth = 0, seen = new Set()) {
     const o = []; if (depth > 6 || seen.has(f)) return o; seen.add(f);
+    if (!depth && isAsync(f)) return body(f, {}); // async component: its whole body runs on the server
     (function w(n) {
       if (n !== f && isFn(n)) return;
       if (ts.isCallExpression(n)) {
@@ -266,24 +316,30 @@ export function scanUi(uiDir, ts) {
     return o;
   }
 
+  // Next.js calls every page "Page", so say which one
+  const where = n => /^(page|layout|template|default|index)\.\w+$/.test(path.basename(rel(n))) ? ` (${path.dirname(rel(n))})` : '';
+  const routes = files.filter(f => /[\\/]app[\\/](.*[\\/])?route\.[jt]s$/.test(f) || /[\\/]pages[\\/]api[\\/]/.test(f));
+  if (routes.length) warnings.add(`${routes.length} Next.js route handler${routes.length > 1 ? 's' : ''} found (first: ${path.relative(uiDir, routes[0]).replace(/\\/g, '/')}). UI calls to them are not linked: they show as unmatched, or link straight to an API endpoint with the same route.`);
   for (const sf of program.getSourceFiles()) {
     if (sf.isDeclarationFile || !files.some(f => path.resolve(sf.fileName) === f)) continue;
     (function w(n) {
-      if (isFn(n) && /^[A-Z]/.test(nameOf(n)) && !ts.isMethodDeclaration(n)) {
+      const isRoute = isFn(n) && routes.includes(path.resolve(sf.fileName)) && /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/.test(nameOf(n));
+      if (isRoute) entries.push({ id: nodeFor(n, {}, 'fn'), title: `${nameOf(n)} route handler (${path.dirname(rel(n))})` });
+      else if (isFn(n) && /^[A-Z]/.test(nameOf(n)) && !ts.isMethodDeclaration(n)) {
         const b = onLoad(n);
-        if (b.length) { const id = 'u' + (ids.size + 1); ids.set('load' + sf.fileName + n.pos, id); nodes[id] = { n: nameOf(n), k: 'component', p: project, ty: path.basename(rel(n)), f: rel(n), l: line(n), b }; entries.push({ id, title: `${nameOf(n)} loads` }); }
+        if (b.length) { const id = 'u' + (ids.size + 1); ids.set('load' + sf.fileName + n.pos, id); nodes[id] = { n: nameOf(n), k: 'component', p: project, ty: path.basename(rel(n)), f: rel(n), l: line(n), b }; entries.push({ id, title: `${nameOf(n)} loads${where(n)}` }); }
       }
-      if (ts.isJsxAttribute(n) && /^on[A-Z]/.test(n.name.getText()) && n.initializer && ts.isJsxExpression(n.initializer) && n.initializer.expression) {
+      if (isFn(n) && /^(generateMetadata|generateStaticParams|getServerSideProps|getStaticProps|getStaticPaths)$/.test(nameOf(n))) entries.push({ id: nodeFor(n, {}), title: `${nameOf(n)}${where(n) || ` (${rel(n)})`}` });
+      if (ts.isJsxAttribute(n) && /^on[A-Z]|^(action|formAction)$/.test(n.name.getText()) && n.initializer && ts.isJsxExpression(n.initializer) && n.initializer.expression) {
         const e = strip(n.initializer.expression), ow = owner(n), comp = nameOf(ow);
         const el = n.parent.parent, tag = el.tagName.getText();
         const label = ts.isJsxOpeningElement(el) ? el.parent.children.filter(ts.isJsxText).map(t => t.text.trim()).filter(Boolean).join(' ').slice(0, 30) : '';
         const o = [];
-        if (isFn(e)) o.push(...body(e, {}).filter(i => i.ret === undefined));
-        else { const f = fnOf(decl(e)); if (f) o.push({ c: nodeFor(f, {}), l: line(n) }); else { const hv = hookVar(e); if (hv?.name === 'useMutation') runParts(queryParts(hv.c), o, [], {}, n); } }
+        handler(e, o, n);
         if (o.length) {
           const id = 'u' + (ids.size + 1); ids.set('ev' + sf.fileName + n.pos, id);
           nodes[id] = { n: `<${tag}> ${n.name.getText()}`, k: 'event', p: project, ty: comp, f: rel(n), l: line(n), b: o };
-          entries.push({ id, title: `${comp}: ${label ? `“${label}”` : `<${tag}>`} ${n.name.getText()}` });
+          entries.push({ id, title: `${comp}: ${label ? `“${label}”` : `<${tag}>`} ${n.name.getText()}${where(n)}` });
         }
       }
       ts.forEachChild(n, w);
