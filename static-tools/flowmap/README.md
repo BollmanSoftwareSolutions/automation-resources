@@ -12,6 +12,8 @@ What you can do in the generated page:
   and file and line at each step.
 - Switch branches, such as cache hit or miss, or simulate a SQL, Redis or HTTP failure.
 - Edit the sample data and see it carried through the flow.
+- Find a flow by page, route, function, file, table or Redis key. Press `/` or Ctrl+K to jump to the search box.
+- See which endpoints the UI reaches and which API calls the map is missing, under Coverage.
 
 What is in this folder:
 
@@ -63,7 +65,16 @@ For projects that use `packages.config`, run `nuget restore` or build once in Vi
 It writes two files:
 
 - `flowmap.html`: open in any browser. It contains function names, file paths, SQL text and conditions from your code, so share it as you would the code.
-- `flowmap.report.txt`: a short list of anything it couldn't link.
+- `flowmap.report.txt`: anything it couldn't link, then a coverage section.
+
+## Coverage
+
+Shown when you pass `--ui`, in the report and on the page's Coverage tab:
+
+- **API calls no flow reaches:** calls found in the UI code that aren't in the map. These are likely gaps in the tool.
+- **Calls that could not be followed:** API functions that look used, but the type of the object they are called on is unknown.
+- **API functions with no caller:** probably unused, common in generated clients.
+- **Endpoints no UI flow reaches:** often used by other apps, server-rendered pages or jobs.
 
 Point `--api` at the folder that contains every project, not only the web project. The report warns when a referenced project is outside it.
 

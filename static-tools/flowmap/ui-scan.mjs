@@ -41,6 +41,7 @@ export function scanUi(uiDir, ts) {
   const K = ts.SyntaxKind;
   const project = (() => { try { return JSON.parse(fs.readFileSync(path.join(uiDir, 'package.json'))).name || 'ui'; } catch { return path.basename(uiDir); } })();
   const nodes = {}, entries = [], ids = new Map(), warnings = new Set();
+  const walkedCalls = new Set(), walkedFns = new Set(); // what the flows went through, for the coverage check
   const isFn = n => n && (ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n));
   const txt = (n, m = 110) => { const s = n.getText().replace(/\s+/g, ' '); return s.length > m ? s.slice(0, m - 1) + '…' : s; };
   const line = n => n.getSourceFile().getLineAndCharacterOfPosition(n.getStart()).line + 1;
@@ -87,6 +88,7 @@ export function scanUi(uiDir, ts) {
   const nameOf = f => {
     if (f.name) return f.name.getText();
     let p = f.parent; while (p && (ts.isCallExpression(p) || ts.isParenthesizedExpression(p))) p = p.parent;
+    if (p && ts.isPropertyAccessExpression(p)) return '(inline)'; // load().then(() => ...)
     return p?.name?.getText?.() ?? (p && ts.isExportAssignment(p) ? path.basename(rel(f)).replace(/\.\w+$/, '') : '(inline)');
   };
 
@@ -172,6 +174,7 @@ export function scanUi(uiDir, ts) {
   }
 
   function nodeFor(f, env, kind) {
+    walkedFns.add(f);
     const urlish = Object.entries(env ?? {}).filter(([, v]) => typeof v === 'string' && v.includes('/') || v?.obj && propNode(v, 'method') || v?.obj && propNode(v, 'url'));
     const key = f.getSourceFile().fileName + f.pos + '|' + urlish.map(([k, v]) => k + (typeof v === 'string' ? v : v.obj.pos + v.obj.getSourceFile().fileName)).join();
     if (ids.has(key)) return ids.get(key);
@@ -243,6 +246,7 @@ export function scanUi(uiDir, ts) {
   }
 
   function call(c, o, env) {
+    walkedCalls.add(c);
     const e = strip(c.expression), n = calleeName(c);
     if (n === 'catch' && ts.isPropertyAccessExpression(e) && c.arguments.length) { // promise.catch(handler): runs only on failure
       const t = [], b = []; V(e.expression, t, env); handler(c.arguments[0], b, c);
@@ -300,7 +304,7 @@ export function scanUi(uiDir, ts) {
 
   // work that runs when a component or hook mounts
   function onLoad(f, depth = 0, seen = new Set()) {
-    const o = []; if (depth > 6 || seen.has(f)) return o; seen.add(f);
+    const o = []; if (depth > 6 || seen.has(f)) return o; seen.add(f); walkedFns.add(f);
     if (!depth && isAsync(f)) return body(f, {}); // async component: its whole body runs on the server
     (function w(n) {
       if (n !== f && isFn(n)) return;
@@ -345,5 +349,55 @@ export function scanUi(uiDir, ts) {
       ts.forEachChild(n, w);
     })(sf);
   }
-  return { project, nodes, entries, warnings: [...warnings] };
+
+  // ---- coverage: API calls in the source that no flow went through ----
+  function coverage() {
+    const at = n => `${rel(n)}:${line(n)}`;
+    const full = f => (ts.isMethodDeclaration(f) && f.parent.name ? f.parent.name.getText() + '.' : '') + nameOf(f);
+    const encl = n => { for (let p = n.parent; p; p = p.parent) if (isFn(p) && nameOf(p) !== '(inline)') return p; return null; };
+    const isUi = f => !f || /^([A-Z]|use[A-Z])/.test(nameOf(f)) && !ts.isMethodDeclaration(f);
+    const refs = new Map(), direct = []; // name -> places it is used
+    const add = (k, n) => refs.has(k) ? refs.get(k).push(n) : refs.set(k, [n]);
+    for (const sf of program.getSourceFiles()) {
+      if (sf.isDeclarationFile || !files.some(f => path.resolve(sf.fileName) === f) || /from\s+['"]msw['"/]/.test(sf.text)) continue; // msw: mock handlers, not calls
+      const alias = new Set();
+      for (const s of sf.statements) if (ts.isImportDeclaration(s) && s.importClause) {
+        if (s.importClause.name) alias.add(s.importClause.name.text);
+        const b = s.importClause.namedBindings; if (b && ts.isNamedImports(b)) b.elements.forEach(e => e.propertyName && alias.add(e.name.text));
+      }
+      (function w(n) {
+        if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n) || ts.isTypeNode(n)) return;
+        if (ts.isCallExpression(n) && http(n, {})) direct.push(n);
+        const p = n.parent;
+        if (ts.isPropertyAccessExpression(n)) add(n.name.text, n);
+        else if (ts.isIdentifier(n) && !(ts.isPropertyAccessExpression(p) && p.name === n) && !(p.name === n && !ts.isShorthandPropertyAssignment(p)) && !ts.isJsxOpeningLikeElement(p) && !ts.isJsxClosingElement(p) && !ts.isExportAssignment(p)) add(alias.has(n.text) ? '*' : n.text, n);
+        ts.forEachChild(n, w);
+      })(sf);
+    }
+    const target = new Map(), resolve = n => { if (!target.has(n)) { let f = null; try { f = fnOf(decl(n)); } catch { } target.set(n, f); } return target.get(n); };
+    const missed = new Map(), uncalled = [], unresolved = [], net = new Set(), users = new Map(), todo = [];
+    const push = f => { if (f && !net.has(f)) { net.add(f); todo.push(f); } };
+    const holds = new Set(); // functions that make an HTTP call themselves
+    for (const c of direct) { const f = encl(c); if (f) { holds.add(f); push(f); } else if (!walkedCalls.has(c)) missed.set(at(c), `${at(c)} ${txt(c, 60)}`); }
+    while (todo.length) {
+      const f = todo.pop(), u = [...(refs.get(nameOf(f)) ?? []), ...(refs.get('*') ?? [])].filter(n => resolve(n) === f && encl(n) !== f);
+      users.set(f, u); u.forEach(n => push(encl(n)));
+    }
+    const isCall = n => { let p = n.parent; while (p && (ts.isParenthesizedExpression(p) || ts.isNonNullExpression(p))) p = p.parent; return p && ts.isCallExpression(p) && strip(p.expression) === n ? p : null; };
+    for (const f of net) {
+      for (const n of users.get(f)) {
+        const c = isCall(n), by = encl(n);
+        if (c && walkedCalls.has(c) || (!c || /^use[A-Z]/.test(nameOf(f))) && walkedFns.has(f)) continue;
+        if (by && !isUi(by) && users.get(by)?.length) continue; // reported where that function is used
+        missed.set(at(n), `${at(n)} ${by ? nameOf(by) + ' uses ' : ''}${full(f)}`);
+      }
+      if (!holds.has(f) || users.get(f).length || walkedFns.has(f)) continue;
+      if (isUi(f)) { for (const c of direct) if (encl(c) === f && !walkedCalls.has(c)) missed.set(at(c), `${at(c)} ${nameOf(f)}: ${txt(c, 60)}`); continue; }
+      // same name used on something whose type is unknown: probably a call to this one
+      const maybe = /^(get|post|put|patch|delete|request|fetch|send|call|query|load|save|create|update|remove|list)$/i.test(nameOf(f)) ? null : (refs.get(nameOf(f)) ?? []).find(n => ts.isPropertyAccessExpression(n) && !resolve(n) && !ck.getSymbolAtLocation(n.name));
+      maybe ? unresolved.push(`${full(f)} (looks used at ${at(maybe)})`) : uncalled.push(`${full(f)} (${at(f)})`);
+    }
+    return { missed: [...missed.values()].sort(), unresolved: unresolved.sort(), uncalled: uncalled.sort() };
+  }
+  return { project, nodes, entries, warnings: [...warnings], coverage: coverage() };
 }
