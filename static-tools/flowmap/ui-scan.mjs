@@ -260,7 +260,7 @@ export function scanUi(uiDir, ts) {
   function valDecl(q, env, d) {
     if (!q || q.getSourceFile().isDeclarationFile) return null;
     if (isFn(q)) return { n: q, env };
-    if (ts.isParameter(q)) { const s = env?.[SCOPE]?.get(q); return s ? (s.more ?? []).reduce((v, n) => both(v, val(n, s.env, d + 1)), val(s.n, s.env, d + 1)) : propsOf(q); }
+    if (ts.isParameter(q)) { const s = env?.[SCOPE]?.get(q); return s ? (s.more ?? []).reduce((v, m) => both(v, val(m.n, m.env, d + 1)), val(s.n, s.env, d + 1)) : propsOf(q); }
     if (ts.isBindingElement(q)) {
       if (!ts.isObjectBindingPattern(q.parent)) return null;
       const b = valDecl(q.parent.parent, env, d + 1);
@@ -320,13 +320,17 @@ export function scanUi(uiDir, ts) {
   function propsOf(q) { if (!jsxUse) indexJsx(); const u = q.parent.parameters?.[0] === q && jsxUse.get(q.parent); return u ? { jsx: u } : null; }
   // Buttons made by a helper or hook, e.g. rowActions({ onDelete }): its parameters come from the places that call it
   let callUse = null;
-  function callers(n) {
+  function callers(n, seen = new Set()) {
     if (!callUse) {
       callUse = new Map();
       for (const sf of program.getSourceFiles()) if (!sf.isDeclarationFile) (function w(c) { if (ts.isCallExpression(c) && c.arguments.length) { const f = localFn(c); if (f) callUse.has(f) ? callUse.get(f).push(c) : callUse.set(f, [c]); } ts.forEachChild(c, w); })(sf);
     }
     const m = new Map();
-    for (let f = n.parent; f; f = f.parent) if (isFn(f) && callUse.has(f)) f.parameters.forEach((p, i) => { const a = callUse.get(f).map(c => c.arguments[i]).filter(Boolean); if (a.length) m.set(p, { n: a[0], env: {}, more: a.slice(1) }); });
+    for (let f = n.parent; f; f = f.parent) if (isFn(f) && callUse.has(f) && !seen.has(f)) {
+      const up = new Set(seen).add(f), from = new Map(); // the caller may only pass on its own parameters, so look at its callers too
+      const envOf = c => from.get(c) ?? from.set(c, up.size > 5 ? {} : callers(c, up)).get(c);
+      f.parameters.forEach((p, i) => { const a = callUse.get(f).filter(c => c.arguments[i]).map(c => ({ n: c.arguments[i], env: envOf(c) })); if (a.length) m.set(p, { ...a[0], more: a.slice(1) }); });
+    }
     return m.size ? { [SCOPE]: m } : {};
   }
   // does this value hold a function or a mutation?
@@ -522,9 +526,10 @@ export function scanUi(uiDir, ts) {
       }
       // menu items, toast actions and the like: { label: 'Remove', onClick: () => ... }
       if ((ts.isPropertyAssignment(n) || ts.isMethodDeclaration(n)) && ts.isObjectLiteralExpression(n.parent) && /^on(Click|Select|Press|Action|Confirm|Cancel|Submit|Change)$/.test(n.name.getText())) {
-        const o = []; handler(isFn(n) ? n : n.initializer, o, n);
+        const o = []; handler(isFn(n) ? n : n.initializer, o, n, callers(n));
         if (o.length) {
-          const label = n.parent.properties.find(p => ts.isPropertyAssignment(p) && /^(label|title|text|name)$/.test(p.name.getText()) && ts.isStringLiteralLike(p.initializer))?.initializer.text.slice(0, 30);
+          const text = e => { e = strip(e); return !e ? '' : ts.isStringLiteralLike(e) ? e.text : ts.isConditionalExpression(e) ? [text(e.whenTrue), text(e.whenFalse)].filter(Boolean).join(' / ') : ''; };
+          const label = n.parent.properties.filter(p => ts.isPropertyAssignment(p) && /^(label|title|text|name)$/.test(p.name.getText())).map(p => text(p.initializer)).find(Boolean)?.slice(0, 40);
           const id = 'u' + (ids.size + 1), comp = nameOf(owner(n)); ids.set('ev' + sf.fileName + n.pos, id);
           nodes[id] = { n: `${label ?? 'item'} ${n.name.getText()}`, k: 'event', p: project, ty: comp, f: rel(n), l: line(n), b: o };
           entries.push({ id, title: `${comp}: ${label ? `“${label}”` : 'item'} ${n.name.getText()}${where(n)}` });
@@ -596,7 +601,7 @@ export function scanUi(uiDir, ts) {
         const m = mutationOf(n); (m && !started(m) ? idle : missed).set(at(n), `${at(n)} ${by ? nameOf(by) + ' uses ' : ''}${full(f)}`);
       }
       if (!holds.has(f) || users.get(f).length || walkedFns.has(f)) continue;
-      if (isUi(f)) { for (const c of direct) if (encl(c) === f && !walkedCalls.has(c)) missed.set(at(c), `${at(c)} ${nameOf(f)}: ${txt(c, 60)}`); continue; }
+      if (isUi(f) || /^(mutationFn|queryFn)$/.test(nameOf(f))) { for (const c of direct) if (encl(c) === f && !walkedCalls.has(c)) { const m = mutationOf(c); (m && !started(m) ? idle : missed).set(at(c), `${at(c)} ${nameOf(f)}: ${txt(c, 60)}`); } continue; }
       // same name used on something whose type is unknown: probably a call to this one
       const maybe = /^(get|post|put|patch|delete|request|fetch|send|call|query|load|save|create|update|remove|list)$/i.test(nameOf(f)) ? null : (refs.get(nameOf(f)) ?? []).find(n => ts.isPropertyAccessExpression(n) && !resolve(n) && !ck.getSymbolAtLocation(n.name));
       maybe ? unresolved.push(`${full(f)} (looks used at ${at(maybe)})`) : uncalled.push(`${full(f)} (${at(f)})`);
