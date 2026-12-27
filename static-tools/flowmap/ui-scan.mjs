@@ -41,7 +41,7 @@ export function scanUi(uiDir, ts) {
   const K = ts.SyntaxKind;
   const project = (() => { try { return JSON.parse(fs.readFileSync(path.join(uiDir, 'package.json'))).name || 'ui'; } catch { return path.basename(uiDir); } })();
   const nodes = {}, entries = [], ids = new Map(), warnings = new Set();
-  const walkedCalls = new Set(), walkedFns = new Set(); // what the flows went through, for the coverage check
+  const walkedCalls = new Set(), walkedFns = new Set(), walkedHttp = new Set(); // what the flows went through, for the coverage check
   const isFn = n => n && (ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n));
   const txt = (n, m = 110) => { const s = n.getText().replace(/\s+/g, ' '); return s.length > m ? s.slice(0, m - 1) + '…' : s; };
   const line = n => n.getSourceFile().getLineAndCharacterOfPosition(n.getStart()).line + 1;
@@ -219,6 +219,7 @@ export function scanUi(uiDir, ts) {
     if (ts.isSwitchStatement(n)) { const cs = n.caseBlock.clauses.map(c => { const b = []; c.statements.forEach(s => V(s, b, env)); return { n: c.expression ? txt(c.expression, 40) : 'default', b }; }); if (cs.some(c => c.b.length)) o.push({ sw: txt(n.expression), l: line(n), cs }); return; }
     if (ts.isVariableDeclaration(n)) { const f = o.length; V(n.initializer, o, env); if (n.initializer) nm(o, f, txt(n.name, 40)); return; }
     if (ts.isCallExpression(n)) return call(n, o, env);
+    if (ts.isNewExpression(n) && n.expression.getText() === 'Promise' && isFn(strip(n.arguments?.[0]))) { o.push(...body(strip(n.arguments[0]), keep(env)).filter(i => i.ret === undefined)); return; }
     ts.forEachChild(n, c => V(c, o, env));
   }
 
@@ -251,7 +252,8 @@ export function scanUi(uiDir, ts) {
       if (n === 'useMemo') { const g = strip(a[0]); return isFn(g) ? val(returned(g), env, d + 1) : null; }
       if (/^(useContext|use)$/.test(n) && a[0]) return val(provided(decl(a[0])), {}, d + 1);
       if (/^(query|mutation|infiniteQuery)Options$/.test(n)) return val(a[0], env, d + 1);
-      const g = a.map(strip).find(isFn); return g ? { n: g, env } : null; // useCallback(fn), debounce(fn)
+      const g = a.map(strip).find(isFn); if (g) return { n: g, env }; // useCallback(fn), debounce(fn)
+      return /^(handleSubmit|debounce|throttle|useCallback|useEffectEvent)$/.test(n) && a[0] ? val(a[0], env, d + 1) : null;
     }
     if (ts.isIdentifier(e)) return valDecl(decl(e), env, d + 1);
     if (ts.isPropertyAccessExpression(e)) { const b = val(e.expression, env, d + 1); return (b && member(b, e.name.text, d + 1)) ?? valDecl(decl(e), env, d + 1); }
@@ -320,13 +322,16 @@ export function scanUi(uiDir, ts) {
   function propsOf(q) { if (!jsxUse) indexJsx(); const u = q.parent.parameters?.[0] === q && jsxUse.get(q.parent); return u ? { jsx: u } : null; }
   // Buttons made by a helper or hook, e.g. rowActions({ onDelete }): its parameters come from the places that call it
   let callUse = null;
-  function callers(n, seen = new Set()) {
+  function callsOf(f) {
     if (!callUse) {
       callUse = new Map();
-      for (const sf of program.getSourceFiles()) if (!sf.isDeclarationFile) (function w(c) { if (ts.isCallExpression(c) && c.arguments.length) { const f = localFn(c); if (f) callUse.has(f) ? callUse.get(f).push(c) : callUse.set(f, [c]); } ts.forEachChild(c, w); })(sf);
+      for (const sf of program.getSourceFiles()) if (!sf.isDeclarationFile) (function w(c) { if (ts.isCallExpression(c)) { const g = localFn(c); if (g) callUse.has(g) ? callUse.get(g).push(c) : callUse.set(g, [c]); } ts.forEachChild(c, w); })(sf);
     }
+    return callUse.get(f) ?? [];
+  }
+  function callers(n, seen = new Set()) {
     const m = new Map();
-    for (let f = n.parent; f; f = f.parent) if (isFn(f) && callUse.has(f) && !seen.has(f)) {
+    for (let f = n.parent; f; f = f.parent) if (isFn(f) && callsOf(f).length && !seen.has(f)) {
       const up = new Set(seen).add(f), from = new Map(); // the caller may only pass on its own parameters, so look at its callers too
       const envOf = c => from.get(c) ?? from.set(c, up.size > 5 ? {} : callers(c, up)).get(c);
       f.parameters.forEach((p, i) => { const a = callUse.get(f).filter(c => c.arguments[i]).map(c => ({ n: c.arguments[i], env: envOf(c) })); if (a.length) m.set(p, { ...a[0], more: a.slice(1) }); });
@@ -421,10 +426,11 @@ export function scanUi(uiDir, ts) {
       if (t.length) o.push({ try: t, l: line(c), ca: [{ n: 'Exception', l: line(c.arguments[0]), b }] }); return;
     }
     if (n === 'addEventListener' && c.arguments.length > 1) { const t = []; handler(c.arguments[1], t, c, env); if (t.length) o.push({ if: `on ${txt(c.arguments[0], 40)}`, l: line(c), t }); return; }
+    if (ts.isCallExpression(e)) { walkedCalls.add(e); handler(e, o, c, env); return; }
     if (ts.isPropertyAccessExpression(e)) V(e.expression, o, env);
     const h = http(c, env); const lam = [];
     for (const a of c.arguments) { const s = strip(a); if (isFn(s)) { if (!/^(setTimeout|addEventListener|useEffect)$/.test(n) || n === 'setTimeout') lam.push(...body(s, {}).filter(i => i.ret === undefined)); } else V(a, o, env); }
-    if (h) { o.push({ h, l: line(c) }); return; }
+    if (h) { walkedHttp.add(c); o.push({ h, l: line(c) }); return; }
     if (/^(fetch|prefetch|ensure)(Infinite)?Query(Data)?$/.test(n) && ts.isPropertyAccessExpression(e) && !fnOf(decl(e))) { const p = queryParts(c, env); if (p.main) return runParts(p, o, [], env, c); }
     const hv = hookVar(e);
     if (hv) {
@@ -465,9 +471,9 @@ export function scanUi(uiDir, ts) {
     }
     if (isFn(e)) { o.push(...body(e, keep(env)).filter(i => i.ret === undefined)); return; }
     if (ts.isCallExpression(e)) { // form.handleSubmit(save), save.bind(null, id)
-      const q = strip(e.expression);
+      const q = strip(e.expression), from = o.length;
       if (calleeName(e) === 'bind' && ts.isPropertyAccessExpression(q)) handler(q.expression, o, at, env); else e.arguments.forEach(a => handler(a, o, at, env));
-      if (!o.length) runVal(origin(e, env), o, [], env, at); // makeHandler(id)
+      if (o.length === from) runVal(origin(e, env), o, [], env, at); // makeHandler(id)
       return;
     }
     if (!ts.isIdentifier(e) && !ts.isPropertyAccessExpression(e)) return;
@@ -539,6 +545,30 @@ export function scanUi(uiDir, ts) {
     })(sf);
   }
 
+  // ---- functions given to a hook or service that keeps them, e.g. scanner.subscribe(onScan) or useHeader({ onBack }) ----
+  // Only those that reach an API call no other flow reaches: what sets them off is not visible here.
+  const undo = (set, size) => { for (const x of [...(set instanceof Map ? set.keys() : set)].slice(size)) set.delete(x); };
+  function registered(e, name, c) {
+    const v = origin(e, callers(c)); if (!flat(v).some(x => x.run || x.n && isFn(x.n) && !x.mut)) return;
+    const n0 = ids.size, c0 = walkedCalls.size, f0 = walkedFns.size, h0 = walkedHttp.size, o = [];
+    handler(e, o, e, callers(c));
+    if (walkedHttp.size === h0 || !o.length) { for (const id of [...ids.values()].slice(n0)) delete nodes[id]; undo(ids, n0); undo(walkedCalls, c0); undo(walkedFns, f0); return; }
+    const id = 'u' + (ids.size + 1), comp = nameOf(owner(c)), to = txt(c.expression, 40); ids.set('reg' + e.getSourceFile().fileName + e.pos, id);
+    nodes[id] = { n: `${name} given to ${to}`, k: 'event', p: project, ty: comp, f: rel(e), l: line(e), b: o };
+    entries.push({ id, title: `${comp}: ${name} given to ${to}${where(c)}` });
+  }
+  for (const sf of program.getSourceFiles()) {
+    if (sf.isDeclarationFile || !files.some(f => path.resolve(sf.fileName) === f)) continue;
+    (function w(n) {
+      if (ts.isCallExpression(n) && !/^(use(Query|Mutation|InfiniteQuery|SuspenseQuery|Queries|Effect|LayoutEffect|Callback|Memo|Ref|State|Reducer)|removeEventListener|unsubscribe|off|then|catch|finally|map|forEach|filter|find|some|every|reduce|sort|mutate|mutateAsync)$/.test(calleeName(n))) for (const a of n.arguments) {
+        const s = strip(a);
+        if (ts.isObjectLiteralExpression(s)) { for (const p of s.properties) if (p.name && !ts.isSpreadAssignment(p)) { const v = ts.isShorthandPropertyAssignment(p) ? p.name : isFn(p) ? p : ts.isPropertyAssignment(p) ? strip(p.initializer) : null; if (v && (isFn(v) || ts.isIdentifier(v) || ts.isPropertyAccessExpression(v))) registered(v, p.name.getText(), n); } }
+        else if (ts.isIdentifier(s) || ts.isPropertyAccessExpression(s)) registered(s, txt(s, 40), n);
+      }
+      ts.forEachChild(n, w);
+    })(sf);
+  }
+
   // ---- coverage: API calls in the source that no flow went through ----
   function coverage() {
     const at = n => `${rel(n)}:${line(n)}`;
@@ -578,8 +608,25 @@ export function scanUi(uiDir, ts) {
       const f = encl(n); if (!f || isUi(f)) return true;
       const k = nameOf(f); return /Fn$|^on[A-Z]/.test(k) ? true : live(k, seen);
     }); }
+    // A mutation that only leaves its hook in the result, under names no caller of the hook takes
+    function dropped(v) {
+      const h = encl(v); if (!h?.body || !ts.isBlock(h.body) || !/^use[A-Z]/.test(nameOf(h)) || !ts.isIdentifier(v.name)) return false;
+      const r = h.body.statements.findLast(ts.isReturnStatement), ob = strip(r?.expression); if (!ob || !ts.isObjectLiteralExpression(ob)) return false;
+      const keys = new Set();
+      for (const n of refs.get(v.name.text) ?? []) {
+        if (n.getSourceFile() !== v.getSourceFile() || n.pos < h.pos || n.end > h.end) continue;
+        if (ts.isPropertyAccessExpression(n.parent) && n.parent.expression === n && STATUS.test(n.parent.name.text)) continue;
+        const p = ob.properties.find(q => q.pos <= n.pos && q.end >= n.end); if (!p?.name) return false; // used inside the hook
+        keys.add(p.name.getText());
+      }
+      return callsOf(h).every(c => {
+        const d = c.parent; if (ts.isExpressionStatement(d)) return true;
+        return ts.isVariableDeclaration(d) && ts.isObjectBindingPattern(d.name) && d.name.elements.every(b => !b.dotDotDotToken && !keys.has((b.propertyName ?? b.name).getText()));
+      }) && (refs.get(nameOf(h)) ?? []).every(n => ts.isCallExpression(n.parent) && n.parent.expression === n && resolve(n)); // not passed around
+    }
     function started(c) {
       const v = c.parent; if (!ts.isVariableDeclaration(v)) return true;
+      if (dropped(v)) return false;
       if (ts.isIdentifier(v.name)) return live(v.name.text, new Set());
       return !ts.isObjectBindingPattern(v.name) || v.name.elements.some(b => b.dotDotDotToken || !ts.isIdentifier(b.name) || /^mutate(Async)?$/.test((b.propertyName ?? b.name).getText()) && live(b.name.text, new Set()));
     }
