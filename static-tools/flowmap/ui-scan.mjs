@@ -75,6 +75,19 @@ export function scanUi(uiDir, ts) {
     }
     return impls.get(name);
   }
+  // dynamic(() => import('./x')) and lazy(() => import('./x').then(m => m.Name)): the component in that file
+  function lazyTarget(c) {
+    const g = strip(c.arguments[0]); if (!isFn(g) || !g.body) return null;
+    let b = strip(ts.isBlock(g.body) ? g.body.statements.find(ts.isReturnStatement)?.expression : g.body), name = 'default';
+    if (b && ts.isCallExpression(b) && calleeName(b) === 'then' && ts.isPropertyAccessExpression(b.expression)) {
+      const m = /=>[\s\S]*?\b\w+\.(\w+)/.exec(b.arguments[0]?.getText() ?? ''); if (m) name = m[1]; // m => m.Name, m => ({ default: m.Name })
+      b = strip(b.expression.expression);
+    }
+    if (!b || !ts.isCallExpression(b) || b.expression.kind !== K.ImportKeyword || !b.arguments[0]) return null;
+    const mod = ck.getSymbolAtLocation(b.arguments[0]); let s = mod && ck.getExportsOfModule(mod).find(x => x.name === name); if (!s) return null;
+    if (s.flags & ts.SymbolFlags.Alias) { try { s = ck.getAliasedSymbol(s); } catch { } }
+    const d = s.declarations?.[0]; return d && ts.isExportAssignment(d) ? (ts.isIdentifier(strip(d.expression)) ? fnOf(decl(d.expression)) : isFn(strip(d.expression)) ? strip(d.expression) : null) : fnOf(d);
+  }
   // declaration -> the function it stands for (unwraps useCallback, memo, createAsyncThunk ...)
   function fnOf(d) {
     if (!d) return null;
@@ -82,6 +95,7 @@ export function scanUi(uiDir, ts) {
     if (isFn(d)) return d;
     const i = strip(d.initializer);
     if (isFn(i)) return i;
+    if (i && ts.isCallExpression(i) && /^(dynamic|lazy)$/.test(calleeName(i))) { const f = lazyTarget(i); if (f) return f; }
     if (i && ts.isCallExpression(i) && !/^use(Query|Mutation|InfiniteQuery|State|Reducer)$/.test(calleeName(i))) return i.arguments.map(strip).find(isFn) ?? null;
     if (i && ts.isIdentifier(i)) return fnOf(decl(i));
     return null;
@@ -246,7 +260,7 @@ export function scanUi(uiDir, ts) {
   function valDecl(q, env, d) {
     if (!q || q.getSourceFile().isDeclarationFile) return null;
     if (isFn(q)) return { n: q, env };
-    if (ts.isParameter(q)) { const s = env?.[SCOPE]?.get(q); return s ? val(s.n, s.env, d + 1) : propsOf(q); }
+    if (ts.isParameter(q)) { const s = env?.[SCOPE]?.get(q); return s ? (s.more ?? []).reduce((v, n) => both(v, val(n, s.env, d + 1)), val(s.n, s.env, d + 1)) : propsOf(q); }
     if (ts.isBindingElement(q)) {
       if (!ts.isObjectBindingPattern(q.parent)) return null;
       const b = valDecl(q.parent.parent, env, d + 1);
@@ -263,9 +277,10 @@ export function scanUi(uiDir, ts) {
       if (!refSets) indexRefs();
       return (refSets.get(b.n.parent) ?? []).reduce((r, x) => both(r, val(x, b.env, d + 1)), null) ?? val(b.n.arguments[0], b.env, d + 1);
     }
-    if (b.jsx) { // on... props are flows of their own where they are written
+    if (b.jsx) { // on... props written out are flows of their own; spread ones are not
       let all = null;
-      if (!/^on[A-Z]/.test(k)) for (const at of b.jsx) for (const p of [...at.properties].reverse()) {
+      for (const at of b.jsx) for (const p of [...at.properties].reverse()) {
+        if (!ts.isJsxSpreadAttribute(p) && /^on[A-Z]/.test(k)) { if (p.name.getText() === k) break; continue; }
         const v = ts.isJsxSpreadAttribute(p) ? val(p.expression, {}, d + 1) : p.name.getText() === k && p.initializer && ts.isJsxExpression(p.initializer) ? val(p.initializer.expression, {}, d + 1) : null;
         const r = v && ts.isJsxSpreadAttribute(p) ? member(v, k, d + 1) : v; if (r) { all = both(all, r); break; }
       }
@@ -303,6 +318,17 @@ export function scanUi(uiDir, ts) {
   }
   function provided(ctx) { if (!jsxUse) indexJsx(); return ctxValue.get(ctx); }
   function propsOf(q) { if (!jsxUse) indexJsx(); const u = q.parent.parameters?.[0] === q && jsxUse.get(q.parent); return u ? { jsx: u } : null; }
+  // Buttons made by a helper or hook, e.g. rowActions({ onDelete }): its parameters come from the places that call it
+  let callUse = null;
+  function callers(n) {
+    if (!callUse) {
+      callUse = new Map();
+      for (const sf of program.getSourceFiles()) if (!sf.isDeclarationFile) (function w(c) { if (ts.isCallExpression(c) && c.arguments.length) { const f = localFn(c); if (f) callUse.has(f) ? callUse.get(f).push(c) : callUse.set(f, [c]); } ts.forEachChild(c, w); })(sf);
+    }
+    const m = new Map();
+    for (let f = n.parent; f; f = f.parent) if (isFn(f) && callUse.has(f)) f.parameters.forEach((p, i) => { const a = callUse.get(f).map(c => c.arguments[i]).filter(Boolean); if (a.length) m.set(p, { n: a[0], env: {}, more: a.slice(1) }); });
+    return m.size ? { [SCOPE]: m } : {};
+  }
   // does this value hold a function or a mutation?
   const carries = v => flat(v).some(x => x.mut || x.ref || x.n && (isFn(x.n) || ts.isObjectLiteralExpression(x.n) && x.n.properties.some(q => ts.isSpreadAssignment(q) || isFn(q) || flat(member(x, q.name.getText().replace(/['"]/g, ''), 0)).some(y => y.mut || y.ref || y.n && isFn(y.n)))));
   // The part of a scope that can change what function f does: options of a surrounding custom hook that carry functions
@@ -380,6 +406,9 @@ export function scanUi(uiDir, ts) {
     return m.size ? { [SCOPE]: m } : {};
   }
 
+  // The scope function f was created in when reached through e, e.g. go in: const { go } = useActions({ remove })
+  const madeIn = (f, e, env) => flat(origin(e, env)).find(x => x.n === f)?.env ?? env;
+
   function call(c, o, env) {
     walkedCalls.add(c);
     const e = strip(c.expression), n = calleeName(c);
@@ -412,11 +441,11 @@ export function scanUi(uiDir, ts) {
         const hf = fnOf(decl(hv.c.expression)); const r2 = hf?.body && ts.isBlock(hf.body) ? hf.body.statements.find(ts.isReturnStatement)?.expression : hf?.body;
         const ob = strip(r2); const p = ob && ts.isObjectLiteralExpression(ob) ? ob.properties.find(q => q.name?.getText() === hv.bound) : null;
         const d = p && (isFn(p) ? p : ts.isShorthandPropertyAssignment(p) ? ck.getShorthandAssignmentValueSymbol(p)?.valueDeclaration : isFn(strip(p.initializer)) ? strip(p.initializer) : decl(p.initializer));
-        const f = fnOf(d); if (f) { o.push({ c: nodeFor(f, bind(f, c.arguments, env)), l: line(c), via: hv.name }); return; }
+        const f = fnOf(d); if (f) { o.push({ c: nodeFor(f, { ...bind(f, c.arguments, env), ...argScope(f, c.arguments, madeIn(f, e, env), env) }), l: line(c), via: hv.name }); return; }
       }
     }
     const f = fnOf(decl(e));
-    if (f && !/^use[A-Z]/.test(n)) { o.push({ c: nodeFor(f, { ...bind(f, c.arguments, env), ...argScope(f, c.arguments, env, env) }), l: line(c), ...(lam.length && { lam }) }); return; }
+    if (f && !/^use[A-Z]/.test(n)) { o.push({ c: nodeFor(f, { ...bind(f, c.arguments, env), ...argScope(f, c.arguments, madeIn(f, e, env), env) }), l: line(c), ...(lam.length && { lam }) }); return; }
     if (f && env === HOOK) return;
     const v = !f && (ts.isIdentifier(e) || ts.isPropertyAccessExpression(e)) ? origin(e, env) : null;
     if (runVal(v, o, c.arguments, env, c, lam.length && { lam })) return;
@@ -438,7 +467,7 @@ export function scanUi(uiDir, ts) {
       return;
     }
     if (!ts.isIdentifier(e) && !ts.isPropertyAccessExpression(e)) return;
-    const f = fnOf(decl(e)); if (f) { o.push({ c: nodeFor(f, keep(env)), l: line(at) }); return; }
+    const f = fnOf(decl(e)); if (f) { o.push({ c: nodeFor(f, keep(madeIn(f, e, env))), l: line(at) }); return; }
     const hv = hookVar(e);
     if (/^use(ActionState|FormState)$/.test(hv?.name ?? '') && hv.idx === 1) return handler(hv.c.arguments[0], o, at, env);
     runVal(origin(e, env), o, [], env, at);
@@ -484,7 +513,7 @@ export function scanUi(uiDir, ts) {
         const el = n.parent.parent, tag = el.tagName.getText();
         const label = ts.isJsxOpeningElement(el) ? el.parent.children.filter(ts.isJsxText).map(t => t.text.trim()).filter(Boolean).join(' ').slice(0, 30) : '';
         const o = [];
-        handler(e, o, n);
+        handler(e, o, n, callers(n));
         if (o.length) {
           const id = 'u' + (ids.size + 1); ids.set('ev' + sf.fileName + n.pos, id);
           nodes[id] = { n: `<${tag}> ${n.name.getText()}`, k: 'event', p: project, ty: comp, f: rel(n), l: line(n), b: o };
