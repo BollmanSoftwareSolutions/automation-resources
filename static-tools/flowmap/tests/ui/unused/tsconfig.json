@@ -1,0 +1,14 @@
+{
+  "compilerOptions": {
+    "jsx": "preserve",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "target": "es2022",
+    "strict": true,
+    "paths": {
+      "@tanstack/react-query": [
+        "../stubs/react-query.d.ts"
+      ]
+    }
+  }
+}

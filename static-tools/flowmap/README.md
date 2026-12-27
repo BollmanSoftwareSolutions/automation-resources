@@ -114,3 +114,12 @@ Create `overrides.json`, include only the sections you need, and add `--override
   reflection, database triggers and code inside stored procedures.
 - Parallel calls (`Task.WhenAll`) are shown one after another. Loops are shown once.
 - An uncaught API exception is shown as a 500, even if your middleware maps it to something else.
+
+## Tests
+
+In this folder:
+
+    npm install typescript@5 --no-save
+    node --test tests/flowmap.test.mjs
+
+The tests scan small React examples in `tests/ui/patterns` and check that each one's API address is reached by a flow, and only by its own. To cover a new pattern, add a file there with an address of its own. `tests/ui/unused` checks that mutations nothing starts are listed as unused. The bundled sample is also run from start to finish if the .NET SDK is installed.
